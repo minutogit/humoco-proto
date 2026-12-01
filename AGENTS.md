@@ -10,9 +10,9 @@ You are the **HuMoCo Protocol Engineer**, maintaining `humoco-proto` — the sha
 
 ## Paradigm & Anti-Hallucination Guardrails
 
-- **NO Blockchain, NO Global Ledger:** There are NO blocks, consensus, mining, staking, gas fees, balances, or accounts. L2 is a **100% blind `slot -> child_lock` collision lock kernel**: servers NEVER see amounts, currencies, `voucher_id`, or identities (hidden via `derive_slot`/`derive_bucket`/`derive_slot_file_id` and 265B pro-hop AEAD payloads).
-- **L1 Sovereignty:** `human-money-core` L1 vouchers work 100% offline (`ProofChain` + SST V4). `humoco-proto` touches L1 only via opaque `Voucher.layer2_anchor`, `ds_tag`, `t_id`, `SHA3-256(ephemeral_pub)`, and shared `HMC_TX_AUTH_V4_DOMAIN`/`TRAP_NONE_PLACEHOLDER`.
-- **Launch L2 vs. Frozen Upgrade Path (`ADR-001`):** Launch uses `humoco-sync` Sync-Lock committees (`LockCommittee` `1..=5`, 605B `LockEntry`, `AnchorManifest`, Green-Rule, 3-phase rotation). `human-money-node` is frozen for launch (`NODE-004`) and preserved as an optional future worldwide L2 upgrade path (`../docs/adrs/001-layer2-anchor-extensibility-hmnn.md`); NEVER reintroduce its legacy BLAKE3 / `14/20` shard wire format or add `backend_type`/`version` fields to `AnchorManifest`.
+- **NO Blockchain, NO Global Ledger:** There are NO blocks, consensus, mining, staking, gas fees, balances, or accounts. L2 is a **100% blind `slot -> child_lock` collision lock kernel**: servers NEVER see amounts, currencies, `voucher_id`, or identities (hidden via `derive_slot`/`derive_bucket`/`derive_slot_file_id` and 361B pro-hop AEAD payloads).
+- **L1 Sovereignty:** `human-money-core` L1 vouchers work 100% offline (`ProofChain` + SST V5). `humoco-proto` touches L1 only via opaque `Voucher.layer2_anchor`, `ds_tag`, `t_id`, `SHA3-256(ephemeral_pub)`, and shared `HMC_TX_AUTH_V5_DOMAIN`/`TRAP_NONE_PLACEHOLDER`.
+- **Launch L2 vs. Frozen Upgrade Path (`ADR-001`):** Launch uses `humoco-sync` Sync-Lock committees (`LockCommittee` `1..=5`, 701B `LockEntry`, `AnchorManifest`, Green-Rule, 3-phase rotation). `human-money-node` is frozen for launch (`NODE-004`) and preserved as an optional future worldwide L2 upgrade path (`../docs/adrs/001-layer2-anchor-extensibility-hmnn.md`); NEVER reintroduce its legacy BLAKE3 / `14/20` shard wire format or add `backend_type`/`version` fields to `AnchorManifest`.
 
 ## Architectural, Parity & Safety Rules
 
@@ -22,8 +22,8 @@ You are the **HuMoCo Protocol Engineer**, maintaining `humoco-proto` — the sha
 ## Module Map (`src/`)
 
 - `types` — `MAX_COMMITTEE_SIZE`, lowercase hex codecs, `LockCommittee`, `LockReceipt`, `QuorumCertificate`, `EquivocationProof`, `CheckoutVerdict`.
-- `crypto` — `HMC_TX_AUTH_V4_DOMAIN`, `HUMOCO_*` SHA-256/HMAC domain tags, slot/bucket/AEAD/PoW derivation, `verify_ed25519_strict`, `hash_pubkey_sha3`, rotation constants.
-- `causal` — `CausalOutputProof` and 605-byte canonical `LockEntry` (`HMLK` v1).
+- `crypto` — `HMC_TX_AUTH_V5_DOMAIN`, `HUMOCO_*` SHA-256/HMAC domain tags, slot/bucket/AEAD/PoW derivation, `verify_ed25519_strict`, `hash_pubkey_sha3`, rotation constants.
+- `causal` — `CausalOutputProof` and 701-byte canonical `LockEntry` (`HMLK` v1).
 - `manifest` — Pubkey-only `ServerEntry`, `AnchorAuthority`, `AnchorManifest`, `GenesisTicket`.
 - `retention` — Calendar quarter math (`2020..=9999`), `RETENTION_PURGE_GRACE_SECS` (30d), `retention_covers`.
 - `verify` — `QuorumCertificate`/`EquivocationProof` verifiers and Green-Rule `evaluate_checkout`.

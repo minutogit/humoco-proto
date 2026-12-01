@@ -709,9 +709,9 @@ impl FreezeSnapshot {
 pub struct SnapshotExport {
     /// Server-signed Phase 1 freeze snapshot attestation.
     pub snapshot: FreezeSnapshot,
-    /// Single-entry slots encoded as canonical 1210-char wire hex.
+    /// Single-entry slots encoded as canonical 1402-char wire hex.
     pub entries: Vec<String>,
-    /// Preserved unresolved `CONFLICT([A, B, ...])` slot entry lists encoded as 1210-char wire hex.
+    /// Preserved unresolved `CONFLICT([A, B, ...])` slot entry lists encoded as 1402-char wire hex.
     pub conflicts: Vec<Vec<String>>,
 }
 
@@ -720,7 +720,7 @@ pub struct SnapshotExport {
 pub enum ResolvedSlot {
     /// Uncontested entry or conflict resolved cleanly by a verified `QuorumCertificate`.
     Single(Box<LockEntry>),
-    /// Multiple distinct spends on `slot` lacking any valid `QuorumCertificate`; preserves SST V4.
+    /// Multiple distinct spends on `slot` lacking any valid `QuorumCertificate`; preserves SST V5.
     Conflict(Vec<LockEntry>),
 }
 

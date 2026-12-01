@@ -1,4 +1,4 @@
-//! Per-hop causal output proofs and canonical 605-byte `LockEntry` wire layout (`SPEC.md` §6.3–6.4).
+//! Per-hop causal output proofs and canonical 701-byte `LockEntry` wire layout (`SPEC.md` §6.3–6.4).
 
 use crate::crypto::{
     hash_pubkey_sha3, required_lock_pow_bits, verify_ed25519_strict, verify_lock_pow,
@@ -17,18 +17,18 @@ pub const LOCK_ENTRY_MAGIC: [u8; 4] = *b"HMLK";
 pub const LOCK_ENTRY_VERSION: u8 = 1;
 
 /// Fixed plaintext byte size of the per-hop AEAD payload before encryption (`SPEC.md` §6.4).
-pub const HOP_PLAINTEXT_LEN: usize = 225;
+pub const HOP_PLAINTEXT_LEN: usize = 321;
 
-/// Fixed encrypted payload byte size (`24B nonce || 225B ciphertext || 16B Poly1305 tag`).
-pub const HOP_ENCRYPTED_PAYLOAD_LEN: usize = 265;
+/// Fixed encrypted payload byte size (`24B nonce || 321B ciphertext || 16B Poly1305 tag`).
+pub const HOP_ENCRYPTED_PAYLOAD_LEN: usize = 361;
 
 /// Byte length of the `LockEntry` identity prefix excluding the trailing 8-byte `pow_nonce`.
-pub const LOCK_ENTRY_IDENTITY_LEN: usize = 597;
+pub const LOCK_ENTRY_IDENTITY_LEN: usize = 693;
 
 /// Total fixed wire length of a canonical `LockEntry` record in bytes.
-pub const LOCK_ENTRY_WIRE_LEN: usize = 605;
+pub const LOCK_ENTRY_WIRE_LEN: usize = 701;
 
-mod serde_hex_265 {
+mod serde_hex_361 {
     use super::{decode_hex_fixed, HOP_ENCRYPTED_PAYLOAD_LEN};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
@@ -54,12 +54,12 @@ mod serde_hex_265 {
             let s = String::deserialize(deserializer)?;
             decode_hex_fixed::<HOP_ENCRYPTED_PAYLOAD_LEN>(&s).map_err(D::Error::custom)
         } else {
-            struct Bytes265Visitor;
-            impl<'de> serde::de::Visitor<'de> for Bytes265Visitor {
+            struct Bytes361Visitor;
+            impl<'de> serde::de::Visitor<'de> for Bytes361Visitor {
                 type Value = [u8; HOP_ENCRYPTED_PAYLOAD_LEN];
 
                 fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("265 bytes")
+                    formatter.write_str("361 bytes")
                 }
 
                 fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
@@ -71,7 +71,7 @@ mod serde_hex_265 {
                         out.copy_from_slice(v);
                         Ok(out)
                     } else {
-                        Err(E::custom(format!("expected 265 bytes, got {}", v.len())))
+                        Err(E::custom(format!("expected 361 bytes, got {}", v.len())))
                     }
                 }
 
@@ -83,12 +83,12 @@ mod serde_hex_265 {
                     for slot in &mut out {
                         *slot = seq
                             .next_element()?
-                            .ok_or_else(|| A::Error::custom("expected 265 bytes"))?;
+                            .ok_or_else(|| A::Error::custom("expected 361 bytes"))?;
                     }
                     Ok(out)
                 }
             }
-            deserializer.deserialize_bytes(Bytes265Visitor)
+            deserializer.deserialize_bytes(Bytes361Visitor)
         }
     }
 }
@@ -175,7 +175,7 @@ impl CausalOutputProof {
     }
 }
 
-/// Canonical 605-byte L2 lock entry stored on disk and transmitted in `POST ?lock` batches (`SPEC.md` §6.4).
+/// Canonical 701-byte L2 lock entry stored on disk and transmitted in `POST ?lock` batches (`SPEC.md` §6.4).
 ///
 /// **Architectural Invariant (ADR-001):** Canonical, transport- and hoster-agnostic L2 wire kernel
 /// shared by Sync-Locks today and targeted for direct adoption by any future HMNN backend. Never
@@ -210,15 +210,15 @@ pub struct LockEntry {
     /// Optional offline creator migration signature (`Some` iff `depth == 0`, over `HUMOCO_ROOT_MIG_AUTH_V1`).
     #[serde(with = "serde_hex_opt_64")]
     pub root_mig_sig: Option<[u8; 64]>,
-    /// Fixed 265-byte per-hop AEAD blob (`24B nonce || ciphertext || Poly1305 tag`).
-    #[serde(with = "serde_hex_265")]
+    /// Fixed 361-byte per-hop AEAD blob (`24B nonce || ciphertext || Poly1305 tag`).
+    #[serde(with = "serde_hex_361")]
     pub encrypted_payload: [u8; HOP_ENCRYPTED_PAYLOAD_LEN],
     /// Proof-of-work nonce satisfying `HUMOCO_LOCK_POW_V1`.
     pub pow_nonce: u64,
 }
 
 impl LockEntry {
-    /// Encodes the 597-byte canonical identity prefix (`wire_bytes[0..597]`) excluding `pow_nonce`.
+    /// Encodes the 693-byte canonical identity prefix (`wire_bytes[0..693]`) excluding `pow_nonce`.
     pub fn identity_bytes(&self) -> Result<[u8; LOCK_ENTRY_IDENTITY_LEN], &'static str> {
         if self.output_branch > 1 {
             return Err("invalid output_branch");
@@ -259,11 +259,11 @@ impl LockEntry {
         } else {
             buf[267] = 0;
         }
-        buf[332..597].copy_from_slice(&self.encrypted_payload);
+        buf[332..693].copy_from_slice(&self.encrypted_payload);
         Ok(buf)
     }
 
-    /// Serializes this entry into the fixed canonical 605-byte binary wire format (`SPEC.md` §6.4).
+    /// Serializes this entry into the fixed canonical 701-byte binary wire format (`SPEC.md` §6.4).
     pub fn to_wire_bytes(&self) -> Result<[u8; LOCK_ENTRY_WIRE_LEN], &'static str> {
         let identity = self.identity_bytes()?;
         let mut out = [0u8; LOCK_ENTRY_WIRE_LEN];
@@ -273,10 +273,10 @@ impl LockEntry {
         Ok(out)
     }
 
-    /// Strictly parses a 605-byte binary `LockEntry` and rejects non-canonical flags/padding.
+    /// Strictly parses a 701-byte binary `LockEntry` and rejects non-canonical flags/padding.
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.len() != LOCK_ENTRY_WIRE_LEN {
-            return Err("LockEntry wire length must be 605 bytes");
+            return Err("LockEntry wire length must be 701 bytes");
         }
         if bytes[0..4] != LOCK_ENTRY_MAGIC {
             return Err("invalid LockEntry magic");
@@ -347,10 +347,10 @@ impl LockEntry {
         }
 
         let mut encrypted_payload = [0u8; HOP_ENCRYPTED_PAYLOAD_LEN];
-        encrypted_payload.copy_from_slice(&bytes[332..597]);
+        encrypted_payload.copy_from_slice(&bytes[332..693]);
 
         let pow_nonce =
-            u64::from_le_bytes(bytes[597..605].try_into().map_err(|_| "pow_nonce slice")?);
+            u64::from_le_bytes(bytes[693..701].try_into().map_err(|_| "pow_nonce slice")?);
 
         Ok(Self {
             slot,
@@ -368,18 +368,18 @@ impl LockEntry {
         })
     }
 
-    /// Parses a lowercase 1210-character hex string into a canonical `LockEntry`.
+    /// Parses a lowercase 1402-character hex string into a canonical `LockEntry`.
     pub fn from_wire_hex(hex_str: &str) -> Result<Self, &'static str> {
         let bytes = decode_hex_fixed::<LOCK_ENTRY_WIRE_LEN>(hex_str)?;
         Self::from_wire_bytes(&bytes)
     }
 
-    /// Serializes this entry as a canonical 1210-character lowercase hex string.
+    /// Serializes this entry as a canonical 1402-character lowercase hex string.
     pub fn to_wire_hex(&self) -> Result<String, &'static str> {
         Ok(hex::encode(self.to_wire_bytes()?))
     }
 
-    /// Computes the canonical `entry_hash` (`SHA-256("HUMOCO_LOCK_ENTRY_V1" || wire_bytes[0..597])`).
+    /// Computes the canonical `entry_hash` (`SHA-256("HUMOCO_LOCK_ENTRY_V1" || wire_bytes[0..693])`).
     pub fn entry_hash(&self) -> Result<[u8; 32], &'static str> {
         let identity = self.identity_bytes()?;
         let mut hasher = Sha256::new();
@@ -580,13 +580,29 @@ mod tests {
         // Change key spending receiver branch 0 MUST fail!
         let mut bad_branch = spend_recv.clone();
         bad_branch.output_branch = 1; // recv1_pub != change1_pub!
-        assert!(bad_branch
-            .verify_entry(&anchor_id, &creator_mig_pub, 8, Some(&root_entry))
-            .is_err());
+        assert_eq!(
+            bad_branch.verify_entry(&anchor_id, &creator_mig_pub, 8, Some(&root_entry)),
+            Err("invalid causal_sig")
+        );
 
         // Non-canonical wire padding rejected
         let mut bad_wire = spend_recv.to_wire_bytes().unwrap();
         bad_wire[175] = 0xFF; // nonzero change_pubkey_hash when has_change == 0
-        assert!(LockEntry::from_wire_bytes(&bad_wire).is_err());
+        assert_eq!(
+            LockEntry::from_wire_bytes(&bad_wire),
+            Err("non-zero change_pubkey_hash when has_change == 0")
+        );
+    }
+
+    #[test]
+    fn test_sst_v5_lock_entry_wire_dimensions_and_rejects_v4_605_bytes() {
+        assert_eq!(HOP_PLAINTEXT_LEN, 321);
+        assert_eq!(HOP_ENCRYPTED_PAYLOAD_LEN, 361);
+        assert_eq!(LOCK_ENTRY_IDENTITY_LEN, 693);
+        assert_eq!(LOCK_ENTRY_WIRE_LEN, 701);
+        assert_eq!(
+            LockEntry::from_wire_bytes(&[0u8; 605]),
+            Err("LockEntry wire length must be 701 bytes")
+        );
     }
 }

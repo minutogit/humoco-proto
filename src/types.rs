@@ -272,9 +272,9 @@ impl LockCommittee {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LockReceiptKind {
-    /// Slot was freshly written or matched identically (`wire_bytes[0..597]`).
+    /// Slot was freshly written or matched identically (`wire_bytes[0..693]`).
     FirstWrite,
-    /// Slot already held a different `wire_bytes[0..597]` spend.
+    /// Slot already held a different `wire_bytes[0..693]` spend.
     ConflictSeen,
 }
 
@@ -308,7 +308,7 @@ pub struct LockReceipt {
     /// Committed (`FirstWrite`) or conflicting stored (`ConflictSeen`) 32-byte `child_lock` (`t_id`).
     #[serde(with = "serde_hex_32")]
     pub child_lock: [u8; 32],
-    /// Canonical `entry_hash` (`SHA-256("HUMOCO_LOCK_ENTRY_V1" || wire_bytes[0..597])`).
+    /// Canonical `entry_hash` (`SHA-256("HUMOCO_LOCK_ENTRY_V1" || wire_bytes[0..693])`).
     #[serde(with = "serde_hex_32")]
     pub entry_hash: [u8; 32],
     /// Encoded bucket retention quarter bound at bucket creation (`YYYY-QN`).

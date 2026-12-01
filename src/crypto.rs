@@ -6,8 +6,8 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use sha3::Sha3_256;
 
-/// Domain separator tag for SST V4 Layer-1 and Layer-2 transaction authorization signatures.
-pub const HMC_TX_AUTH_V4_DOMAIN: &[u8] = b"HMC_TX_AUTH_V4";
+/// Domain separator tag for SST V5 Layer-1 and Layer-2 transaction authorization signatures.
+pub const HMC_TX_AUTH_V5_DOMAIN: &[u8] = b"HMC_TX_AUTH_V5";
 
 /// Sentinel placeholder string denoting the absence of a Shared-Signature Trap.
 pub const TRAP_NONE_PLACEHOLDER: &str = "none";
@@ -52,7 +52,7 @@ pub const HOP_AEAD_KEY_DOMAIN: &[u8] = b"HUMOCO_HOP_AEAD_KEY_V1";
 /// Domain tag for deterministic per-hop XChaCha20-Poly1305 AEAD nonce derivation (`SPEC.md` §6.4).
 pub const HOP_AEAD_NONCE_DOMAIN: &[u8] = b"HUMOCO_HOP_AEAD_NONCE_V1";
 
-/// Domain tag for canonical `LockEntry` identity hash over `wire_bytes[0..597]` (`SPEC.md` §6.4).
+/// Domain tag for canonical `LockEntry` identity hash over `wire_bytes[0..693]` (`SPEC.md` §6.4).
 pub const LOCK_ENTRY_DOMAIN: &[u8] = b"HUMOCO_LOCK_ENTRY_V1";
 
 /// Domain tag for bucket hash-chain initialization at `write_seq = 0` (`SPEC.md` §6.6).
@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn test_l1_constants_preserved_and_domain_tags() {
-        assert_eq!(HMC_TX_AUTH_V4_DOMAIN, b"HMC_TX_AUTH_V4");
+        assert_eq!(HMC_TX_AUTH_V5_DOMAIN, b"HMC_TX_AUTH_V5");
         assert_eq!(TRAP_NONE_PLACEHOLDER, "none");
         assert_eq!(ANCHOR_MANIFEST_DOMAIN.len(), 26);
         assert_eq!(CAUSAL_OUTPUT_DOMAIN.len(), 23);

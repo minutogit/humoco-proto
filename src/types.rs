@@ -8,6 +8,15 @@ use sha2::{Digest, Sha256};
 /// Maximum number of lock servers permitted in a voucher's `LockCommittee` (`SPEC.md` §6.3).
 pub const MAX_COMMITTEE_SIZE: usize = 5;
 
+/// Canonical JSON `"error"` code returned with HTTP `422` when a spend at depth >= 1 lacks its parent entry.
+pub const LOCK_ERR_MISSING_PARENT: &str = "missing_parent";
+
+/// Canonical JSON `"error"` code returned with HTTP `507` when a bucket reaches its entry limit.
+pub const LOCK_ERR_BUCKET_ENTRY_LIMIT_REACHED: &str = "bucket_entry_limit_reached";
+
+/// Canonical JSON `"error"` code returned with HTTP `410` when a bucket has passed retention purge.
+pub const LOCK_ERR_RETENTION_EXPIRED: &str = "retention_expired";
+
 /// 32-byte Ed25519 public key identifying a Sync Lock server (`lock_pub`).
 pub type LockPubKey = [u8; 32];
 

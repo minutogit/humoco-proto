@@ -1820,7 +1820,7 @@ mod tests {
             &anchor_id,
             &rev1,
             &prop,
-            &[exp1, exp2, exp3],
+            &[exp1.clone(), exp2.clone(), exp3.clone()],
             &[qc1],
             DEFAULT_LOCK_POW_BASE_BITS,
         )
@@ -1834,6 +1834,55 @@ mod tests {
             Some(ResolvedSlot::Conflict(v)) if v.len() == 2
         ));
         assert!(union_has_unresolved_conflicts(&resolved));
+
+        // 2. Valid QC on a third competing child_lock for e2_a.slot + empty-receipt QC matching
+        // (e2_a.slot, e2_a.child_lock) must NOT heal conflict on e2_a/e2_b
+        let e2_c = make_root_entry(anchor_id, &creator_mig_sk, 2, 23);
+        let e2_c_eh = e2_c.entry_hash().unwrap();
+        let qc_other_child = QuorumCertificate {
+            slot: e2_a.slot,
+            child_lock: e2_c.child_lock,
+            receipts: [&sk1, &sk2]
+                .iter()
+                .map(|sk| {
+                    let lp = sk.verifying_key().to_bytes();
+                    let mut r = LockReceipt {
+                        kind: LockReceiptKind::FirstWrite,
+                        lock_pub: lp,
+                        bucket: derive_bucket(&anchor_id, &lp),
+                        slot: e2_c.slot,
+                        child_lock: e2_c.child_lock,
+                        entry_hash: e2_c_eh,
+                        retain_until_quarter: q,
+                        write_seq: 1,
+                        bucket_head: [0x66; 32],
+                        recipient_nonce: [0x77; 32],
+                        sig: [0; 64],
+                    };
+                    r.sig = sk.sign(&r.digest()).to_bytes();
+                    r
+                })
+                .collect(),
+        };
+        let qc_empty_receipts_same_lock = QuorumCertificate {
+            slot: e2_a.slot,
+            child_lock: e2_a.child_lock,
+            receipts: Vec::new(),
+        };
+        let resolved_unhealed = resolve_import_union(
+            &anchor_id,
+            &rev1,
+            &prop,
+            &[exp1, exp2, exp3],
+            &[qc_other_child, qc_empty_receipts_same_lock],
+            DEFAULT_LOCK_POW_BASE_BITS,
+        )
+        .unwrap();
+        assert!(matches!(
+            resolved_unhealed.slots.get(&e2_a.slot),
+            Some(ResolvedSlot::Conflict(v)) if v.len() == 2
+        ));
+        assert!(union_has_unresolved_conflicts(&resolved_unhealed));
     }
 
     #[test]
@@ -2196,11 +2245,50 @@ mod tests {
             "cosigner-anchored import with root entries requires bound_root_slot"
         );
 
-        // 3. Matching bound_root_slot + cold-empty None snapshot reconciles cleanly to Some(root_a.slot)
+        // 3. Matching bound_root_slot on both snapshots AND with a cold-empty None snapshot reconcile cleanly
+        let exp2_same = make_bound_snap(&sk2, vec![root_a.clone()], Some(root_a.slot));
+        let ok_both =
+            resolve_import_union(&anchor_id, &rev1, &prop, &[exp1.clone(), exp2_same], &[], 0)
+                .unwrap();
+        assert_eq!(ok_both.bound_root_slot, Some(root_a.slot));
+
         let exp3_empty = make_bound_snap(&sk3, vec![], None);
         let ok_union =
             resolve_import_union(&anchor_id, &rev1, &prop, &[exp1, exp3_empty], &[], 0).unwrap();
         assert_eq!(ok_union.bound_root_slot, Some(root_a.slot));
+
+        // 4. Single-field snapshot metadata mismatches (from_rev mismatch & non-permanent snapshot)
+        let mut wrong_rev_exp = make_bound_snap(&sk2, vec![], None);
+        wrong_rev_exp.snapshot.from_rev = 99;
+        wrong_rev_exp.snapshot.sig = sk2.sign(&wrong_rev_exp.snapshot.digest()).to_bytes();
+        assert_eq!(
+            resolve_import_union(
+                &anchor_id,
+                &rev1,
+                &prop,
+                &[make_bound_snap(&sk1, vec![], None), wrong_rev_exp],
+                &[],
+                0
+            )
+            .unwrap_err(),
+            "snapshot anchor_id or from_rev mismatch"
+        );
+
+        let mut non_perm_exp = make_bound_snap(&sk2, vec![], None);
+        non_perm_exp.snapshot.permanent = false;
+        non_perm_exp.snapshot.sig = sk2.sign(&non_perm_exp.snapshot.digest()).to_bytes();
+        assert_eq!(
+            resolve_import_union(
+                &anchor_id,
+                &rev1,
+                &prop,
+                &[make_bound_snap(&sk1, vec![], None), non_perm_exp],
+                &[],
+                0
+            )
+            .unwrap_err(),
+            "snapshot is not permanently bound to this proposal"
+        );
     }
 
     #[test]

@@ -749,7 +749,7 @@ pub enum ResolvedSlot {
 pub struct ResolvedImportUnion {
     /// Per-slot resolved entries sorted by canonical `slot`.
     pub slots: BTreeMap<[u8; 32], ResolvedSlot>,
-    /// Unambiguous `(parent_slot, output_branch) -> slot` claims across single & conflict parents.
+    /// Unambiguous `(parent_entry_hash, output_branch) -> child_slot` claims across single & conflict parents.
     pub output_claims: BTreeMap<([u8; 32], u8), [u8; 32]>,
     /// Reconciled single-voucher root slot binding (`Some` iff the frozen bucket was bound).
     pub bound_root_slot: Option<[u8; 32]>,
@@ -846,6 +846,7 @@ pub fn resolve_import_union(
     ordered.sort_by_key(|(d, s, _)| (*d, *s));
 
     let mut verified_slots: BTreeMap<[u8; 32], Vec<LockEntry>> = BTreeMap::new();
+    let mut parent_entry_hashes: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
     let mut has_root_entry = false;
     for (_d, slot, entries) in ordered {
         let mut valid_list = Vec::with_capacity(entries.len());
@@ -882,7 +883,7 @@ pub fn resolve_import_union(
                     .ok_or(
                         "imported entry fails causal verification against all candidate parents",
                     )?;
-                let _ = matched_parent;
+                parent_entry_hashes.insert(entry.entry_hash()?, matched_parent.entry_hash()?);
             }
             valid_list.push(entry);
         }
@@ -904,7 +905,7 @@ pub fn resolve_import_union(
     for (slot, entries) in verified_slots {
         if entries.len() == 1 {
             let e = entries.into_iter().next().ok_or("empty slot list")?;
-            record_output_claim(&mut output_claims, &e)?;
+            record_output_claim(&mut output_claims, &parent_entry_hashes, &e)?;
             slots.insert(slot, ResolvedSlot::Single(Box::new(e)));
             continue;
         }
@@ -925,11 +926,11 @@ pub fn resolve_import_union(
         });
 
         if let Some(winner) = qc_winner.cloned() {
-            record_output_claim(&mut output_claims, &winner)?;
+            record_output_claim(&mut output_claims, &parent_entry_hashes, &winner)?;
             slots.insert(slot, ResolvedSlot::Single(Box::new(winner)));
         } else {
             for e in &entries {
-                record_output_claim(&mut output_claims, e)?;
+                record_output_claim(&mut output_claims, &parent_entry_hashes, e)?;
             }
             slots.insert(slot, ResolvedSlot::Conflict(entries));
         }
@@ -947,18 +948,23 @@ pub fn resolve_import_union(
 
 fn record_output_claim(
     claims: &mut BTreeMap<([u8; 32], u8), [u8; 32]>,
+    parent_entry_hashes: &BTreeMap<[u8; 32], [u8; 32]>,
     entry: &LockEntry,
 ) -> Result<(), &'static str> {
     if entry.depth == 0 {
         return Ok(());
     }
-    match claims.get(&(entry.parent_slot, entry.output_branch)) {
+    let eh = entry.entry_hash()?;
+    let parent_eh = *parent_entry_hashes
+        .get(&eh)
+        .ok_or("imported entry missing verified parent entry hash")?;
+    match claims.get(&(parent_eh, entry.output_branch)) {
         Some(existing) if *existing != entry.slot => {
-            Err("ambiguous child slot claim for (parent_slot, output_branch)")
+            Err("ambiguous child slot claim for (parent_entry_hash, output_branch)")
         }
         Some(_) => Ok(()),
         None => {
-            claims.insert((entry.parent_slot, entry.output_branch), entry.slot);
+            claims.insert((parent_eh, entry.output_branch), entry.slot);
             Ok(())
         }
     }
@@ -2195,5 +2201,195 @@ mod tests {
         let ok_union =
             resolve_import_union(&anchor_id, &rev1, &prop, &[exp1, exp3_empty], &[], 0).unwrap();
         assert_eq!(ok_union.bound_root_slot, Some(root_a.slot));
+    }
+
+    #[test]
+    fn test_resolve_import_union_keys_output_claims_by_parent_entry_hash() {
+        let creator_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let (s1, sk1, _) = make_server(11, NominatedBy::Creator);
+        let (s2, sk2, _) = make_server(12, NominatedBy::Creator);
+        let (s3, _, _) = make_server(13, NominatedBy::Creator);
+        let q = crate::encode_quarter(2028, 3).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2],
+            successors: vec![s3.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: Vec::new(),
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let mut prop = MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s3],
+            new_successors: Vec::new(),
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        prop.proposer_sig = Some(creator_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        let prop_hash = prop.core_digest().unwrap();
+
+        let shared_slot = derive_slot(&anchor_id, &[0xAA; 32]);
+        let sk_a = SigningKey::from_bytes(&[0x41; 32]);
+        let sk_b = SigningKey::from_bytes(&[0x42; 32]);
+        let sk_child_a = SigningKey::from_bytes(&[0x43; 32]);
+        let sk_child_b = SigningKey::from_bytes(&[0x44; 32]);
+
+        let make_root = |sk: &SigningKey, child_lock: [u8; 32], recv_sk: &SigningKey| {
+            let sender_pubkey = sk.verifying_key().to_bytes();
+            let receiver_pubkey_hash = hash_pubkey_sha3(&recv_sk.verifying_key().to_bytes());
+            let mut cp = CausalOutputProof {
+                anchor_id,
+                slot: shared_slot,
+                parent_slot: [0; 32],
+                output_branch: 0,
+                depth: 0,
+                child_lock,
+                sender_pubkey,
+                receiver_pubkey_hash,
+                change_pubkey_hash: None,
+                causal_sig: [0; 64],
+            };
+            cp.causal_sig = sk.sign(&cp.digest().unwrap()).to_bytes();
+            let rms = creator_sk
+                .sign(&compute_root_mig_auth_digest(
+                    &anchor_id,
+                    &shared_slot,
+                    &sender_pubkey,
+                ))
+                .to_bytes();
+            LockEntry {
+                slot: shared_slot,
+                parent_slot: [0; 32],
+                output_branch: 0,
+                depth: 0,
+                child_lock,
+                sender_pubkey,
+                receiver_pubkey_hash,
+                change_pubkey_hash: None,
+                causal_sig: cp.causal_sig,
+                root_mig_sig: Some(rms),
+                encrypted_payload: [0x22; crate::HOP_ENCRYPTED_PAYLOAD_LEN],
+                pow_nonce: 0,
+            }
+        };
+        let make_child = |slot_b: u8, sender_sk: &SigningKey| {
+            let slot = derive_slot(&anchor_id, &[slot_b; 32]);
+            let child_lock = [slot_b.wrapping_add(1); 32];
+            let sender_pubkey = sender_sk.verifying_key().to_bytes();
+            let receiver_pubkey_hash = [slot_b.wrapping_add(2); 32];
+            let mut cp = CausalOutputProof {
+                anchor_id,
+                slot,
+                parent_slot: shared_slot,
+                output_branch: 0,
+                depth: 1,
+                child_lock,
+                sender_pubkey,
+                receiver_pubkey_hash,
+                change_pubkey_hash: None,
+                causal_sig: [0; 64],
+            };
+            cp.causal_sig = sender_sk.sign(&cp.digest().unwrap()).to_bytes();
+            LockEntry {
+                slot,
+                parent_slot: shared_slot,
+                output_branch: 0,
+                depth: 1,
+                child_lock,
+                sender_pubkey,
+                receiver_pubkey_hash,
+                change_pubkey_hash: None,
+                causal_sig: cp.causal_sig,
+                root_mig_sig: None,
+                encrypted_payload: [0x33; crate::HOP_ENCRYPTED_PAYLOAD_LEN],
+                pow_nonce: 0,
+            }
+        };
+
+        let root_a = make_root(&sk_a, [0x11; 32], &sk_child_a);
+        let root_b = make_root(&sk_b, [0x22; 32], &sk_child_b);
+        let child_a = make_child(0xB1, &sk_child_a);
+        let child_b = make_child(0xB2, &sk_child_b);
+
+        let make_snap = |sk: &SigningKey, entries: Vec<LockEntry>| {
+            let state_hash = compute_freeze_state_hash(&anchor_id, 1, &entries, &[]).unwrap();
+            let mut snap = FreezeSnapshot {
+                anchor_id,
+                bucket: derive_bucket(&anchor_id, &sk.verifying_key().to_bytes()),
+                from_rev: 1,
+                retain_until_quarter: q,
+                write_seq: entries.len() as u64,
+                bucket_head: [0x55; 32],
+                state_hash,
+                bound_root_slot: None,
+                permanent: true,
+                proposal_hash: Some(prop_hash),
+                frozen_at: 1_760_100_010,
+                expires_at: None,
+                lock_pub: sk.verifying_key().to_bytes(),
+                sig: [0; 64],
+            };
+            snap.sig = sk.sign(&snap.digest()).to_bytes();
+            SnapshotExport {
+                snapshot: snap,
+                entries: entries
+                    .into_iter()
+                    .map(|e| e.to_wire_hex().unwrap())
+                    .collect(),
+                conflicts: Vec::new(),
+            }
+        };
+
+        let union = resolve_import_union(
+            &anchor_id,
+            &rev1,
+            &prop,
+            &[
+                make_snap(&sk1, vec![root_a.clone(), child_a.clone()]),
+                make_snap(&sk2, vec![root_b.clone(), child_b.clone()]),
+            ],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            union.output_claims.get(&(root_a.entry_hash().unwrap(), 0)),
+            Some(&child_a.slot)
+        );
+        assert_eq!(
+            union.output_claims.get(&(root_b.entry_hash().unwrap(), 0)),
+            Some(&child_b.slot)
+        );
+
+        // Same parent_entry_hash claiming two different child slots on ob=0 MUST still fail
+        let child_b_conflict = make_child(0xB3, &sk_child_b);
+        let err = resolve_import_union(
+            &anchor_id,
+            &rev1,
+            &prop,
+            &[
+                make_snap(&sk1, vec![root_b.clone(), child_b]),
+                make_snap(&sk2, vec![root_b, child_b_conflict]),
+            ],
+            &[],
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "ambiguous child slot claim for (parent_entry_hash, output_branch)"
+        );
     }
 }

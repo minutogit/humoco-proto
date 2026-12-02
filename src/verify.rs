@@ -2,6 +2,7 @@
 //! verifiers for HuMoCo Sync Locks (`SPEC.md` §6, Concept §5.3).
 
 use crate::crypto::derive_bucket;
+use crate::manifest::AnchorManifest;
 use crate::retention::{decode_quarter, retention_covers};
 use crate::types::{
     CheckoutVerdict, EquivocationProof, LockCommittee, LockPubKey, LockReceipt, LockReceiptKind,
@@ -14,9 +15,28 @@ struct CheckoutPolicy<'a> {
     anchor_id: &'a [u8; 32],
     init_deletable_at_ms: u64,
     manifest_retain_until_quarter: u16,
+    manifest_revision: u64,
 }
 
 impl QuorumCertificate {
+    /// Returns the uniform `manifest_revision` (`>= 1`) shared by all receipts in this certificate.
+    pub fn manifest_revision(&self) -> Result<u64, &'static str> {
+        let Some(first) = self.receipts.first() else {
+            return Err("quorum certificate contains no receipts");
+        };
+        if first.manifest_revision == 0 {
+            return Err("receipt manifest_revision must be positive");
+        }
+        if self
+            .receipts
+            .iter()
+            .any(|r| r.manifest_revision != first.manifest_revision)
+        {
+            return Err("inconsistent manifest_revision across quorum receipts");
+        }
+        Ok(first.manifest_revision)
+    }
+
     /// Verifies that this `QuorumCertificate` contains at least `committee.threshold` distinct,
     /// validly signed `FirstWrite` receipts from `committee` members for `(self.slot, self.child_lock)`.
     ///
@@ -26,7 +46,7 @@ impl QuorumCertificate {
         committee: &LockCommittee,
         expected_retain_until_quarter: Option<u16>,
     ) -> Result<(), &'static str> {
-        self.verify_inner(committee, None, expected_retain_until_quarter)
+        self.verify_inner(committee, None, expected_retain_until_quarter, None)
     }
 
     /// Verifies this `QuorumCertificate` with strict `anchor_id`-derived bucket binding and exact
@@ -41,6 +61,41 @@ impl QuorumCertificate {
             committee,
             Some(anchor_id),
             Some(expected_retain_until_quarter),
+            None,
+        )
+    }
+
+    /// Verifies this `QuorumCertificate` with strict `anchor_id`-derived bucket binding, retention
+    /// quarter, and exact `expected_manifest_revision` enforcement.
+    pub fn verify_with_anchor_and_revision(
+        &self,
+        committee: &LockCommittee,
+        anchor_id: &[u8; 32],
+        expected_retain_until_quarter: u16,
+        expected_manifest_revision: u64,
+    ) -> Result<(), &'static str> {
+        self.verify_inner(
+            committee,
+            Some(anchor_id),
+            Some(expected_retain_until_quarter),
+            Some(expected_manifest_revision),
+        )
+    }
+
+    /// Verifies this `QuorumCertificate` against the exact committee snapshot in `manifest` for
+    /// its self-reported `manifest_revision`, preventing historical quorum-downgrade reuse.
+    pub fn verify_for_manifest(
+        &self,
+        manifest: &AnchorManifest,
+        anchor_id: &[u8; 32],
+    ) -> Result<(), &'static str> {
+        let rev = self.manifest_revision()?;
+        let committee = manifest.committee_for_revision(rev)?;
+        self.verify_with_anchor_and_revision(
+            &committee,
+            anchor_id,
+            manifest.retain_until_quarter,
+            rev,
         )
     }
 
@@ -49,6 +104,7 @@ impl QuorumCertificate {
         committee: &LockCommittee,
         expected_anchor_id: Option<&[u8; 32]>,
         expected_retain_until_quarter: Option<u16>,
+        expected_manifest_revision: Option<u64>,
     ) -> Result<(), &'static str> {
         committee.validate()?;
 
@@ -58,9 +114,15 @@ impl QuorumCertificate {
         if self.receipts.len() < usize::from(committee.threshold) {
             return Err("insufficient receipts for quorum threshold");
         }
+        if let Some(exp_rev) = expected_manifest_revision {
+            if exp_rev == 0 {
+                return Err("expected manifest_revision must be positive");
+            }
+        }
 
         let mut seen_signers = HashSet::with_capacity(self.receipts.len());
         let mut expected_entry_hash: Option<[u8; 32]> = None;
+        let mut expected_rev: Option<u64> = expected_manifest_revision;
 
         for receipt in &self.receipts {
             if receipt.kind != LockReceiptKind::FirstWrite {
@@ -77,6 +139,20 @@ impl QuorumCertificate {
             }
             if receipt.write_seq == 0 {
                 return Err("receipt write_seq must be positive");
+            }
+            if receipt.manifest_revision == 0 {
+                return Err("receipt manifest_revision must be positive");
+            }
+            match expected_rev {
+                None => expected_rev = Some(receipt.manifest_revision),
+                Some(rev) if rev != receipt.manifest_revision => {
+                    return Err(if expected_manifest_revision.is_some() {
+                        "receipt manifest_revision mismatch"
+                    } else {
+                        "inconsistent manifest_revision across quorum receipts"
+                    });
+                }
+                _ => {}
             }
             decode_quarter(receipt.retain_until_quarter)?;
             if let Some(expected_q) = expected_retain_until_quarter {
@@ -164,8 +240,9 @@ pub fn evaluate_checkout(
     )
 }
 
-/// Evaluates merchant PoS checkout receipts together with `anchor_id` bucket binding and
-/// `init.deletable_at` vs. `retain_until_quarter` retention enforcement (Concept §4.3, §5.3, §6.6).
+/// Evaluates merchant PoS checkout receipts together with `anchor_id` bucket binding,
+/// `init.deletable_at` vs. `retain_until_quarter` retention enforcement, and exact active
+/// `manifest_revision` binding (Concept §4.3, §5.3, §6.6).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_checkout_with_policy(
     committee: &LockCommittee,
@@ -174,6 +251,7 @@ pub fn evaluate_checkout_with_policy(
     expected_child_lock: &[u8; 32],
     init_deletable_at_ms: u64,
     manifest_retain_until_quarter: u16,
+    manifest_revision: u64,
     receipts: &[LockReceipt],
     trusted_servers: &[LockPubKey],
 ) -> CheckoutVerdict {
@@ -187,6 +265,7 @@ pub fn evaluate_checkout_with_policy(
             anchor_id,
             init_deletable_at_ms,
             manifest_retain_until_quarter,
+            manifest_revision,
         }),
     )
 }
@@ -204,7 +283,9 @@ fn evaluate_checkout_inner(
     }
 
     if let Some(p) = policy {
-        if !retention_covers(p.init_deletable_at_ms, p.manifest_retain_until_quarter) {
+        if p.manifest_revision == 0
+            || !retention_covers(p.init_deletable_at_ms, p.manifest_retain_until_quarter)
+        {
             return CheckoutVerdict::Red;
         }
     }
@@ -217,13 +298,16 @@ fn evaluate_checkout_inner(
             || receipt.slot != *expected_slot
             || receipt.recipient_nonce == [0u8; 32]
             || receipt.write_seq == 0
+            || receipt.manifest_revision == 0
             || decode_quarter(receipt.retain_until_quarter).is_err()
         {
             continue;
         }
 
         if let Some(p) = policy {
-            if receipt.bucket != derive_bucket(p.anchor_id, &receipt.lock_pub) {
+            if receipt.manifest_revision != p.manifest_revision
+                || receipt.bucket != derive_bucket(p.anchor_id, &receipt.lock_pub)
+            {
                 continue;
             }
         }
@@ -275,7 +359,7 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     #[allow(clippy::too_many_arguments)]
-    fn make_signed_receipt(
+    fn make_signed_receipt_rev(
         sk: &SigningKey,
         kind: LockReceiptKind,
         anchor_id: &[u8; 32],
@@ -284,6 +368,7 @@ mod tests {
         entry_hash: [u8; 32],
         write_seq: u64,
         retain_until_quarter: u16,
+        manifest_revision: u64,
     ) -> LockReceipt {
         let lock_pub = sk.verifying_key().to_bytes();
         let mut r = LockReceipt {
@@ -294,6 +379,7 @@ mod tests {
             child_lock,
             entry_hash,
             retain_until_quarter,
+            manifest_revision,
             write_seq,
             bucket_head: [0x55; 32],
             recipient_nonce: [0x99; 32],
@@ -301,6 +387,30 @@ mod tests {
         };
         r.sig = sk.sign(&r.digest()).to_bytes();
         r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_signed_receipt(
+        sk: &SigningKey,
+        kind: LockReceiptKind,
+        anchor_id: &[u8; 32],
+        slot: [u8; 32],
+        child_lock: [u8; 32],
+        entry_hash: [u8; 32],
+        write_seq: u64,
+        retain_until_quarter: u16,
+    ) -> LockReceipt {
+        make_signed_receipt_rev(
+            sk,
+            kind,
+            anchor_id,
+            slot,
+            child_lock,
+            entry_hash,
+            write_seq,
+            retain_until_quarter,
+            1,
+        )
     }
 
     #[test]
@@ -515,6 +625,7 @@ mod tests {
                 &child_a,
                 uncaught_deletable_at_ms,
                 q_2031_q2,
+                1,
                 &[r0.clone(), r1.clone()],
                 &pubs
             ),
@@ -541,6 +652,7 @@ mod tests {
                 &child_a,
                 covered_ms,
                 q_2031_q2,
+                1,
                 &[r0.clone(), short_r1],
                 &pubs
             ),
@@ -556,6 +668,7 @@ mod tests {
                 &child_a,
                 covered_ms,
                 q_2031_q2,
+                1,
                 &[r0, r1],
                 &pubs
             ),
@@ -607,17 +720,20 @@ mod tests {
         };
         qc.verify(&committee, Some(q)).unwrap();
         qc.verify_with_anchor(&committee, &anchor_id, q).unwrap();
+        qc.verify_with_anchor_and_revision(&committee, &anchor_id, q, 1)
+            .unwrap();
+        assert_eq!(qc.manifest_revision(), Ok(1));
 
         // JSON & bincode roundtrips preserve exact signature validity
         let qc_json = serde_json::to_string(&qc).unwrap();
         let qc_from_json: QuorumCertificate = serde_json::from_str(&qc_json).unwrap();
         qc_from_json
-            .verify_with_anchor(&committee, &anchor_id, q)
+            .verify_with_anchor_and_revision(&committee, &anchor_id, q, 1)
             .unwrap();
         let qc_bin = bincode::serialize(&qc).unwrap();
         let qc_from_bin: QuorumCertificate = bincode::deserialize(&qc_bin).unwrap();
         qc_from_bin
-            .verify_with_anchor(&committee, &anchor_id, q)
+            .verify_with_anchor_and_revision(&committee, &anchor_id, q, 1)
             .unwrap();
 
         // Duplicate signer rejected
@@ -626,10 +742,61 @@ mod tests {
             child_lock: child_a,
             receipts: vec![r0.clone(), r0.clone()],
         };
-        assert!(dup_qc.verify(&committee, Some(q)).is_err());
+        assert_eq!(
+            dup_qc.verify(&committee, Some(q)),
+            Err("duplicate receipt signer in quorum certificate")
+        );
 
-        // Equivocation proof convicts sk0
-        let r0_b = make_signed_receipt(
+        // Mixed manifest_revision in QC rejected
+        let r1_rev2 = make_signed_receipt_rev(
+            &sk1,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            [0x77; 32],
+            1,
+            q,
+            2,
+        );
+        let mixed_qc = QuorumCertificate {
+            slot,
+            child_lock: child_a,
+            receipts: vec![r0.clone(), r1_rev2],
+        };
+        assert_eq!(
+            mixed_qc.manifest_revision(),
+            Err("inconsistent manifest_revision across quorum receipts")
+        );
+        assert_eq!(
+            mixed_qc.verify_with_anchor(&committee, &anchor_id, q),
+            Err("inconsistent manifest_revision across quorum receipts")
+        );
+
+        // Zero manifest_revision rejected
+        let r1_rev0 = make_signed_receipt_rev(
+            &sk1,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            [0x77; 32],
+            1,
+            q,
+            0,
+        );
+        let zero_rev_qc = QuorumCertificate {
+            slot,
+            child_lock: child_a,
+            receipts: vec![r1_rev0, r0.clone()],
+        };
+        assert_eq!(
+            zero_rev_qc.verify_with_anchor(&committee, &anchor_id, q),
+            Err("receipt manifest_revision must be positive")
+        );
+
+        // Equivocation proof convicts sk0 EVEN across distinct manifest revisions
+        let r0_b_rev2 = make_signed_receipt_rev(
             &sk0,
             LockReceiptKind::FirstWrite,
             &anchor_id,
@@ -638,10 +805,11 @@ mod tests {
             [0x88; 32],
             2,
             q,
+            2,
         );
         let eq = EquivocationProof {
             receipt_a: r0,
-            receipt_b: r0_b,
+            receipt_b: r0_b_rev2,
         };
         assert_eq!(eq.verify().unwrap(), pk0);
 
@@ -650,6 +818,6 @@ mod tests {
             receipt_a: r1.clone(),
             receipt_b: r1,
         };
-        assert!(non_eq.verify().is_err());
+        assert_eq!(non_eq.verify(), Err("receipts do not conflict"));
     }
 }

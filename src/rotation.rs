@@ -769,7 +769,6 @@ pub fn resolve_import_union(
 ) -> Result<ResolvedImportUnion, &'static str> {
     proposal.verify_against_manifest(anchor_id, active_manifest)?;
     let active_committee = active_manifest.committee()?;
-    let historical_committees = active_manifest.verified_committees()?;
     let proposal_hash = proposal.core_digest()?;
 
     if exports.len() < usize::from(active_committee.threshold) {
@@ -898,7 +897,7 @@ pub fn resolve_import_union(
         return Err("cosigner-anchored import with root entries requires bound_root_slot");
     }
 
-    // Resolve conflicts per slot using verified QuorumCertificates across historical committees.
+    // Resolve conflicts per slot using QuorumCertificates strictly bound to the active committee revision.
     let mut slots: BTreeMap<[u8; 32], ResolvedSlot> = BTreeMap::new();
     let mut output_claims: BTreeMap<([u8; 32], u8), [u8; 32]> = BTreeMap::new();
 
@@ -918,10 +917,14 @@ pub fn resolve_import_union(
                 qc.slot == slot
                     && qc.child_lock == entry.child_lock
                     && qc.receipts.iter().all(|r| r.entry_hash == eh)
-                    && historical_committees.iter().any(|comm| {
-                        qc.verify_with_anchor(comm, anchor_id, active_manifest.retain_until_quarter)
-                            .is_ok()
-                    })
+                    && qc
+                        .verify_with_anchor_and_revision(
+                            &active_committee,
+                            anchor_id,
+                            active_manifest.retain_until_quarter,
+                            active_manifest.revision,
+                        )
+                        .is_ok()
             })
         });
 
@@ -1801,6 +1804,7 @@ mod tests {
                     child_lock: e1_win.child_lock,
                     entry_hash: e1_eh,
                     retain_until_quarter: q,
+                    manifest_revision: 1,
                     write_seq: 1,
                     bucket_head: [0x66; 32],
                     recipient_nonce: [0x77; 32],
@@ -1854,6 +1858,7 @@ mod tests {
                         child_lock: e2_c.child_lock,
                         entry_hash: e2_c_eh,
                         retain_until_quarter: q,
+                        manifest_revision: 1,
                         write_seq: 1,
                         bucket_head: [0x66; 32],
                         recipient_nonce: [0x77; 32],
@@ -2478,6 +2483,228 @@ mod tests {
         assert_eq!(
             err,
             "ambiguous child slot claim for (parent_entry_hash, output_branch)"
+        );
+    }
+
+    #[test]
+    fn test_pure_growth_receipt_downgrade_rejected_by_manifest_revision() {
+        let creator_mig_sk = SigningKey::from_bytes(&[211; 32]);
+        let (s1, sk1, _) = make_server(1, NominatedBy::Creator);
+        let (s2, sk2, _) = make_server(2, NominatedBy::Creator);
+        let (s3, sk3, _) = make_server(3, NominatedBy::Creator);
+        let (s4, _, _) = make_server(4, NominatedBy::Creator);
+
+        let q = encode_quarter(2035, 4).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 1,
+            servers: vec![s1.clone()],
+            successors: vec![s4.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: Vec::new(),
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+
+        let mut prop_1_to_2 = MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            new_successors: vec![s4.clone()],
+            retain_until_quarter: q,
+            proposed_at: 1_760_050_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        let pd12 = prop_1_to_2.core_digest().unwrap();
+        prop_1_to_2.proposer_sig = Some(creator_mig_sk.sign(&pd12).to_bytes());
+        let cert_1_to_2 = build_cert(
+            anchor_id,
+            &rev1,
+            &[&sk1],
+            &[&sk1, &sk2, &sk3],
+            prop_1_to_2.clone(),
+            compute_import_union_state_hash(&anchor_id, 2, None, &BTreeMap::new()).unwrap(),
+        );
+        let rev2 = AnchorManifest {
+            revision: 2,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            successors: vec![s4.clone()],
+            authority: rev1.authority.clone(),
+            migration_chain: vec![cert_1_to_2],
+            issued_at_ms: 1_760_050_500_000,
+            retain_until_quarter: q,
+        };
+        rev2.verify_anchor_id(&anchor_id).unwrap();
+
+        assert_eq!(rev2.committee_for_revision(1).unwrap().threshold, 1);
+        assert_eq!(rev2.committee_for_revision(2).unwrap().threshold, 2);
+        assert_eq!(
+            rev2.committee_for_revision(0),
+            Err("manifest_revision out of range")
+        );
+        assert_eq!(
+            rev2.committee_for_revision(3),
+            Err("manifest_revision out of range")
+        );
+
+        let prop_2_to_3 = MigrationProposal {
+            anchor_id,
+            from_rev: 2,
+            to_rev: 3,
+            new_threshold: 2,
+            new_servers: vec![s1.clone(), s2.clone(), s4],
+            new_successors: Vec::new(),
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::HolderStandby,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        let prop23_hash = prop_2_to_3.core_digest().unwrap();
+
+        let e_win = make_root_entry(anchor_id, &creator_mig_sk, 1, 11);
+        let e_lose = make_root_entry(anchor_id, &creator_mig_sk, 1, 12);
+
+        let sign_receipt = |sk: &SigningKey, entry: &LockEntry, manifest_rev: u64| {
+            let lp = sk.verifying_key().to_bytes();
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub: lp,
+                bucket: derive_bucket(&anchor_id, &lp),
+                slot: entry.slot,
+                child_lock: entry.child_lock,
+                entry_hash: entry.entry_hash().unwrap(),
+                retain_until_quarter: q,
+                manifest_revision: manifest_rev,
+                write_seq: 1,
+                bucket_head: [0x66; 32],
+                recipient_nonce: [0x77; 32],
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            r
+        };
+
+        // 1. Compromised Genesis s1 stamps a lone rev=1 receipt trying to downgrade rev=2
+        let rogue_r1_rev1 = sign_receipt(&sk1, &e_lose, 1);
+        let rogue_qc_rev1 = QuorumCertificate {
+            slot: e_lose.slot,
+            child_lock: e_lose.child_lock,
+            receipts: vec![rogue_r1_rev1.clone()],
+        };
+        assert_eq!(
+            rogue_qc_rev1.verify_with_anchor_and_revision(
+                &rev2.committee().unwrap(),
+                &anchor_id,
+                q,
+                rev2.revision,
+            ),
+            Err("insufficient receipts for quorum threshold")
+        );
+
+        // If s1 stamps manifest_revision=2 on a lone receipt, rev=2 also rejects insufficient quorum
+        let lone_r1_rev2 = sign_receipt(&sk1, &e_lose, 2);
+        let lone_qc_rev2 = QuorumCertificate {
+            slot: e_lose.slot,
+            child_lock: e_lose.child_lock,
+            receipts: vec![lone_r1_rev2],
+        };
+        assert_eq!(
+            lone_qc_rev2.verify_for_manifest(&rev2, &anchor_id),
+            Err("insufficient receipts for quorum threshold")
+        );
+
+        // PoS checkout on active rev=2 must ignore s1's rev=1 receipt -> Yellow, NEVER Green
+        let trusted_all = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+        assert_eq!(
+            crate::verify::evaluate_checkout_with_policy(
+                &rev2.committee().unwrap(),
+                &anchor_id,
+                &e_lose.slot,
+                &e_lose.child_lock,
+                1_893_456_000_000,
+                q,
+                rev2.revision,
+                &[rogue_r1_rev1],
+                &trusted_all,
+            ),
+            crate::types::CheckoutVerdict::Yellow
+        );
+
+        // 2. Migration rev2 -> rev3: rogue 1/1 rev=1 QC MUST NOT heal conflict,
+        //    whereas genuine 2/3 rev=2 QC (s1+s2) DOES heal it.
+        let make_snap = |sk: &SigningKey, entries: Vec<LockEntry>| {
+            let state_hash = compute_freeze_state_hash(&anchor_id, 2, &entries, &[]).unwrap();
+            let mut snap = FreezeSnapshot {
+                anchor_id,
+                bucket: derive_bucket(&anchor_id, &sk.verifying_key().to_bytes()),
+                from_rev: 2,
+                retain_until_quarter: q,
+                write_seq: entries.len() as u64,
+                bucket_head: [0x55; 32],
+                state_hash,
+                bound_root_slot: None,
+                permanent: true,
+                proposal_hash: Some(prop23_hash),
+                frozen_at: 1_760_100_010,
+                expires_at: None,
+                lock_pub: sk.verifying_key().to_bytes(),
+                sig: [0; 64],
+            };
+            snap.sig = sk.sign(&snap.digest()).to_bytes();
+            SnapshotExport {
+                snapshot: snap,
+                entries: entries
+                    .into_iter()
+                    .map(|e| e.to_wire_hex().unwrap())
+                    .collect(),
+                conflicts: Vec::new(),
+            }
+        };
+        let exp1 = make_snap(&sk1, vec![e_lose.clone()]);
+        let exp2 = make_snap(&sk2, vec![e_win.clone()]);
+        let exp3 = make_snap(&sk3, vec![e_win.clone()]);
+
+        let unresolved = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &[exp1.clone(), exp2.clone(), exp3.clone()],
+            &[rogue_qc_rev1],
+            DEFAULT_LOCK_POW_BASE_BITS,
+        )
+        .unwrap();
+        assert!(matches!(
+            unresolved.slots.get(&e_win.slot),
+            Some(ResolvedSlot::Conflict(v)) if v.len() == 2
+        ));
+
+        let legit_qc_rev2 = QuorumCertificate {
+            slot: e_win.slot,
+            child_lock: e_win.child_lock,
+            receipts: vec![sign_receipt(&sk2, &e_win, 2), sign_receipt(&sk3, &e_win, 2)],
+        };
+        let healed = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &[exp1, exp2, exp3],
+            &[legit_qc_rev2],
+            DEFAULT_LOCK_POW_BASE_BITS,
+        )
+        .unwrap();
+        assert_eq!(
+            healed.slots.get(&e_win.slot),
+            Some(&ResolvedSlot::Single(Box::new(e_win)))
         );
     }
 }

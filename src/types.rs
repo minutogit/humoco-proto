@@ -322,6 +322,8 @@ pub struct LockReceipt {
     pub entry_hash: [u8; 32],
     /// Encoded bucket retention quarter bound at bucket creation (`YYYY-QN`).
     pub retain_until_quarter: u16,
+    /// AnchorManifest revision active when the server issued this receipt (`>= 1`).
+    pub manifest_revision: u64,
     /// Server bucket sequence counter (`>= 1` after first committed slot).
     pub write_seq: u64,
     /// Bucket hash-chain tip at the time this receipt was issued.
@@ -336,7 +338,7 @@ pub struct LockReceipt {
 }
 
 impl LockReceipt {
-    /// Computes the canonical 257-byte preimage SHA-256 digest signed in `sig` (`SPEC.md` §6.6.2).
+    /// Computes the canonical 265-byte preimage SHA-256 digest signed in `sig` (`SPEC.md` §6.6.2).
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(LOCK_RECEIPT_DOMAIN);
@@ -347,6 +349,7 @@ impl LockReceipt {
         hasher.update(self.child_lock);
         hasher.update(self.entry_hash);
         hasher.update(self.retain_until_quarter.to_le_bytes());
+        hasher.update(self.manifest_revision.to_le_bytes());
         hasher.update(self.write_seq.to_le_bytes());
         hasher.update(self.bucket_head);
         hasher.update(self.recipient_nonce);

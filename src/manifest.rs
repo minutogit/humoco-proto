@@ -269,6 +269,19 @@ impl AnchorManifest {
         self.verify_chain_report().map(|r| r.historical_committees)
     }
 
+    /// Returns the cryptographically verified `LockCommittee` for exact 1-based `revision` (`1..=self.revision`).
+    pub fn committee_for_revision(&self, revision: u64) -> Result<LockCommittee, &'static str> {
+        if revision == 0 || revision > self.revision {
+            return Err("manifest_revision out of range");
+        }
+        let historical = self.verified_committees()?;
+        let idx = usize::try_from(revision - 1).map_err(|_| "manifest_revision overflow")?;
+        historical
+            .get(idx)
+            .cloned()
+            .ok_or("manifest_revision out of range")
+    }
+
     /// Returns `true` if any migration along the verified chain reduced co-signer protection.
     pub fn has_reduced_cosigner_protection(&self) -> Result<bool, &'static str> {
         self.verify_chain_report()

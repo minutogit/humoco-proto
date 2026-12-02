@@ -1299,6 +1299,8 @@ pub struct RevocationReplacementTarget {
 pub struct SyncRevocationNotice {
     /// Hex-encoded admin public key of the retiring server (`S.admin_pub`).
     pub drop_pub: String,
+    /// Canonical write URL of the revoked server itself (prevents cross-server replay).
+    pub write_url: String,
     /// Notice creation timestamp in UTC Unix seconds.
     pub issued_at: u64,
     /// Effective timestamp in UTC Unix seconds.
@@ -1309,6 +1311,32 @@ pub struct SyncRevocationNotice {
     pub replacement: Option<RevocationReplacementTarget>,
     /// Hex-encoded Ed25519 signature created by `S.admin_sk`.
     pub signature: String,
+}
+
+fn normalize_url_for_revocation_match(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return None;
+    }
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let tail_trimmed = tail.trim_end_matches('/');
+    Some(format!(
+        "{}://{}{}",
+        scheme_lower,
+        authority.to_ascii_lowercase(),
+        tail_trimmed
+    ))
 }
 
 impl SyncRevocationNotice {
@@ -1323,8 +1351,9 @@ impl SyncRevocationNotice {
             None => ("", "", String::new()),
         };
         format!(
-            "HUMOCO-DROP-REVOKE-V1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "HUMOCO-DROP-REVOKE-V1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.drop_pub.to_ascii_lowercase(),
+            self.write_url,
             self.issued_at,
             self.effective_at,
             rep_w,
@@ -1334,11 +1363,26 @@ impl SyncRevocationNotice {
         )
     }
 
-    /// Strictly verifies `signature` against `expected_admin_pub` and checks field invariants.
-    pub fn verify(&self, expected_admin_pub: &[u8; 32]) -> Result<(), &'static str> {
+    /// Strictly verifies `signature` against `expected_admin_pub`, validates fields, and binds
+    /// `self.write_url` to `expected_write_url` (rejecting self-redirect replacements).
+    pub fn verify(
+        &self,
+        expected_admin_pub: &[u8; 32],
+        expected_write_url: &str,
+    ) -> Result<(), &'static str> {
         let drop_pub_bytes = decode_hex_fixed::<32>(&self.drop_pub.to_ascii_lowercase())?;
         if drop_pub_bytes != *expected_admin_pub {
             return Err("revocation notice drop_pub mismatches server admin_pub");
+        }
+        let Some(norm_notice_write) = normalize_url_for_revocation_match(&self.write_url) else {
+            return Err("invalid revocation notice write_url");
+        };
+        let Some(norm_expected_write) = normalize_url_for_revocation_match(expected_write_url)
+        else {
+            return Err("invalid expected revocation write_url");
+        };
+        if norm_notice_write != norm_expected_write {
+            return Err("revocation notice write_url mismatches target server");
         }
         if self.issued_at == 0 || self.effective_at == 0 {
             return Err("revocation timestamps must be positive");
@@ -1357,10 +1401,14 @@ impl SyncRevocationNotice {
             if VerifyingKey::from_bytes(&rep_pk).is_err() {
                 return Err("invalid replacement drop_pub");
             }
-            if (!rep.write_url.starts_with("http://") && !rep.write_url.starts_with("https://"))
-                || (!rep.read_url.starts_with("http://") && !rep.read_url.starts_with("https://"))
-            {
+            let Some(norm_rep_write) = normalize_url_for_revocation_match(&rep.write_url) else {
                 return Err("invalid replacement URL scheme");
+            };
+            let Some(norm_rep_read) = normalize_url_for_revocation_match(&rep.read_url) else {
+                return Err("invalid replacement URL scheme");
+            };
+            if norm_rep_write == norm_notice_write || norm_rep_read == norm_notice_write {
+                return Err("revocation self-redirect replacement is not allowed");
             }
         }
         let sig_bytes = decode_hex_fixed::<64>(&self.signature.to_ascii_lowercase())?;
@@ -1895,8 +1943,10 @@ mod tests {
         let admin_sk = SigningKey::from_bytes(&[77; 32]);
         let admin_pub = admin_sk.verifying_key().to_bytes();
         let new_admin_sk = SigningKey::from_bytes(&[88; 32]);
+        let target_write = "https://privat.example/sync.php";
         let mut notice = SyncRevocationNotice {
             drop_pub: hex::encode(admin_pub),
+            write_url: target_write.into(),
             issued_at: 1_760_000_000,
             effective_at: 1_760_000_000,
             reason: Some("Planned host migration".into()),
@@ -1912,11 +1962,74 @@ mod tests {
                 .sign(notice.canonical_message().as_bytes())
                 .to_bytes(),
         );
-        assert!(notice.verify(&admin_pub).is_ok());
+        assert_eq!(
+            notice.verify(&admin_pub, "HTTPS://PRIVAT.example/sync.php/"),
+            Ok(())
+        );
+
+        // Cross-server replay with identical admin_pub must fail closed
+        assert_eq!(
+            notice.verify(&admin_pub, "https://firma.example/sync.php"),
+            Err("revocation notice write_url mismatches target server")
+        );
 
         let mut tampered = notice.clone();
         tampered.effective_at += 1;
-        assert!(tampered.verify(&admin_pub).is_err());
+        assert_eq!(
+            tampered.verify(&admin_pub, target_write),
+            Err("invalid revocation signature")
+        );
+
+        let mut self_redirect = notice.clone();
+        self_redirect.replacement.as_mut().unwrap().write_url = target_write.into();
+        self_redirect.signature = hex::encode(
+            admin_sk
+                .sign(self_redirect.canonical_message().as_bytes())
+                .to_bytes(),
+        );
+        assert_eq!(
+            self_redirect.verify(&admin_pub, target_write),
+            Err("revocation self-redirect replacement is not allowed")
+        );
+
+        let mut self_redirect_read = notice.clone();
+        self_redirect_read.replacement.as_mut().unwrap().read_url = target_write.into();
+        assert_eq!(
+            self_redirect_read.verify(&admin_pub, target_write),
+            Err("revocation self-redirect replacement is not allowed")
+        );
+
+        let mut zero_issued = notice.clone();
+        zero_issued.issued_at = 0;
+        assert_eq!(
+            zero_issued.verify(&admin_pub, target_write),
+            Err("revocation timestamps must be positive")
+        );
+
+        let mut zero_effective = notice.clone();
+        zero_effective.effective_at = 0;
+        assert_eq!(
+            zero_effective.verify(&admin_pub, target_write),
+            Err("revocation timestamps must be positive")
+        );
+
+        let mut boundary_reason = notice.clone();
+        boundary_reason.reason = Some("r".repeat(200));
+        boundary_reason.signature = hex::encode(
+            admin_sk
+                .sign(boundary_reason.canonical_message().as_bytes())
+                .to_bytes(),
+        );
+        assert_eq!(boundary_reason.verify(&admin_pub, target_write), Ok(()));
+
+        for bad_reason in ["r".repeat(201), "a\nb".into(), "a\rb".into(), "a\0b".into()] {
+            let mut n = notice.clone();
+            n.reason = Some(bad_reason);
+            assert_eq!(
+                n.verify(&admin_pub, target_write),
+                Err("invalid revocation reason")
+            );
+        }
     }
 
     #[test]

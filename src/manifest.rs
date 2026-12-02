@@ -54,23 +54,41 @@ pub struct ServerEntry {
     pub lock_pub: LockPubKey,
     /// Authority role that nominated this slot.
     pub nominated_by: NominatedBy,
+    /// UTC Unix seconds timestamp signed inside `locator_sig` (`HUMOCO-LOCK-DELEGATE-V1`).
+    pub locator_issued_at: u64,
+    /// Admin-signed Ed25519 delegation signature binding `(write_url, read_url, locator_issued_at)`
+    /// to `(admin_pub, lock_pub)`.
+    #[serde(with = "serde_hex_64")]
+    pub locator_sig: [u8; 64],
 }
 
 impl ServerEntry {
-    /// Validates URL sizes, key encodings, and guarantor index bounds.
+    /// Validates URL policies, key encodings, signed locator delegation, and guarantor index bounds.
     pub fn validate(&self, guarantor_count: usize) -> Result<(), &'static str> {
-        if self.write_url.is_empty()
-            || self.write_url.len() > MAX_SERVER_URL_LEN
-            || self.read_url.is_empty()
-            || self.read_url.len() > MAX_SERVER_URL_LEN
-        {
-            return Err("server URL empty or exceeds length limit");
+        if !crate::crypto::is_valid_locator_url(&self.write_url) {
+            return Err("invalid server write_url locator");
+        }
+        if !crate::crypto::is_valid_locator_url(&self.read_url) {
+            return Err("invalid server read_url locator");
+        }
+        if self.locator_issued_at == 0 {
+            return Err("server locator_issued_at must be positive");
         }
         if VerifyingKey::from_bytes(&self.admin_pub).is_err() {
             return Err("invalid server admin_pub Ed25519 key");
         }
         if VerifyingKey::from_bytes(&self.lock_pub).is_err() {
             return Err("invalid server lock_pub Ed25519 key");
+        }
+        let delegate_msg = crate::crypto::format_lock_delegate_message(
+            &self.admin_pub,
+            &self.lock_pub,
+            &self.write_url,
+            &self.read_url,
+            self.locator_issued_at,
+        );
+        if !verify_ed25519_strict(&self.admin_pub, delegate_msg.as_bytes(), &self.locator_sig) {
+            return Err("invalid server locator_sig delegation signature");
         }
         if let NominatedBy::Guarantor(idx) = self.nominated_by {
             if usize::from(idx) >= guarantor_count {
@@ -304,6 +322,61 @@ impl AnchorManifest {
 
         Ok(Sha256::digest(&buf).into())
     }
+
+    /// Returns `true` when two manifests share identical revision, threshold, authority,
+    /// retention quarter, and ordered active/successor server identities (`same_identity`),
+    /// ignoring mutable server locator URLs and locator signatures.
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.threshold == other.threshold
+            && self.authority == other.authority
+            && self.retain_until_quarter == other.retain_until_quarter
+            && self.servers.len() == other.servers.len()
+            && self
+                .servers
+                .iter()
+                .zip(&other.servers)
+                .all(|(a, b)| a.same_identity(b))
+            && self.successors.len() == other.successors.len()
+            && self
+                .successors
+                .iter()
+                .zip(&other.successors)
+                .all(|(a, b)| a.same_identity(b))
+    }
+
+    /// Merges newer signed `(write_url, read_url, locator_issued_at, locator_sig)` locators from
+    /// a candidate manifest of identical `revision` and operator/committee identity.
+    pub fn merge_same_revision_locators(
+        &mut self,
+        candidate: &AnchorManifest,
+    ) -> Result<bool, &'static str> {
+        candidate.validate_local()?;
+        if !self.same_identity(candidate)
+            || self.issued_at_ms != candidate.issued_at_ms
+            || self.migration_chain != candidate.migration_chain
+        {
+            return Err("candidate manifest does not match local manifest revision history");
+        }
+        let mut changed = false;
+        for cur in self.servers.iter_mut().chain(self.successors.iter_mut()) {
+            if let Some(cand) = candidate
+                .servers
+                .iter()
+                .chain(candidate.successors.iter())
+                .find(|s| s.lock_pub == cur.lock_pub)
+            {
+                if cand.locator_issued_at > cur.locator_issued_at {
+                    cur.write_url = cand.write_url.clone();
+                    cur.read_url = cand.read_url.clone();
+                    cur.locator_issued_at = cand.locator_issued_at;
+                    cur.locator_sig = cand.locator_sig;
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
 }
 
 /// Server-signed offline genesis ticket authorizing initial bucket creation for an anchor set (`SPEC.md` §6.5).
@@ -353,18 +426,30 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     fn sample_server(seed: u8, role: NominatedBy) -> ServerEntry {
-        let admin = SigningKey::from_bytes(&[seed; 32])
-            .verifying_key()
-            .to_bytes();
+        let admin_sk = SigningKey::from_bytes(&[seed; 32]);
+        let admin = admin_sk.verifying_key().to_bytes();
         let lock = SigningKey::from_bytes(&[seed.wrapping_add(100); 32])
             .verifying_key()
             .to_bytes();
+        let write_url = format!("https://s{seed}.example/sync.php");
+        let read_url = format!("https://s{seed}.example/locks");
+        let locator_issued_at = 1_794_916_800;
+        let msg = crate::crypto::format_lock_delegate_message(
+            &admin,
+            &lock,
+            &write_url,
+            &read_url,
+            locator_issued_at,
+        );
+        let locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
         ServerEntry {
-            write_url: format!("https://s{seed}.example/sync.php"),
-            read_url: format!("https://s{seed}.example/locks"),
+            write_url,
+            read_url,
             admin_pub: admin,
             lock_pub: lock,
             nominated_by: role,
+            locator_issued_at,
+            locator_sig,
         }
     }
 
@@ -411,23 +496,177 @@ mod tests {
         // Invalid threshold / guarantor bounds rejected
         let mut bad_q = m1.clone();
         bad_q.threshold = 1; // 2*1 <= 3
-        assert!(bad_q.validate().is_err());
+        assert_eq!(
+            bad_q.validate().unwrap_err(),
+            "committee threshold must satisfy 2 * threshold > members.len()"
+        );
 
         let mut bad_g = m1.clone();
         bad_g.servers[1].nominated_by = NominatedBy::Guarantor(1);
-        assert!(bad_g.validate().is_err());
+        assert_eq!(
+            bad_g.validate().unwrap_err(),
+            "guarantor nomination index out of range"
+        );
 
         // JSON roundtrip preserves exact anchor_id
         let json = serde_json::to_string(&m1).unwrap();
         let decoded: AnchorManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.rev1_anchor_id().unwrap(), id1);
 
-        // Relocating locator URLs with identical keys/nomination preserves anchor_id
+        // Relocating locator URLs with identical keys/nomination and valid admin signature preserves anchor_id
+        let admin_sk_0 = SigningKey::from_bytes(&[1; 32]);
         let mut relocated = m1.clone();
         relocated.servers[0].write_url = "https://moved-s1.example/sync.php".into();
         relocated.servers[0].read_url = "https://moved-s1.example/d-0001".into();
+        relocated.servers[0].locator_issued_at += 10;
+        let reloc_msg = crate::crypto::format_lock_delegate_message(
+            &relocated.servers[0].admin_pub,
+            &relocated.servers[0].lock_pub,
+            &relocated.servers[0].write_url,
+            &relocated.servers[0].read_url,
+            relocated.servers[0].locator_issued_at,
+        );
+        relocated.servers[0].locator_sig = admin_sk_0.sign(reloc_msg.as_bytes()).to_bytes();
+        relocated.validate().unwrap();
         assert_eq!(relocated.rev1_anchor_id().unwrap(), id1);
         assert!(relocated.servers[0].same_identity(&m1.servers[0]));
+    }
+
+    #[test]
+    fn test_server_entry_locator_signature_and_url_policy() {
+        let m1 = sample_manifest();
+        let anchor_id = m1.rev1_anchor_id().unwrap();
+        m1.validate().unwrap();
+
+        // 1. Unsigned URL tampering (read_url or write_url) must fail both validate() and verify_anchor_id().
+        let mut tampered_write = m1.clone();
+        tampered_write.servers[0].write_url = "https://evil-proxy.tld/sync.php".into();
+        assert_eq!(
+            tampered_write.validate(),
+            Err("invalid server locator_sig delegation signature")
+        );
+        assert_eq!(
+            tampered_write.verify_anchor_id(&anchor_id),
+            Err("invalid server locator_sig delegation signature")
+        );
+
+        let mut tampered_read = m1.clone();
+        tampered_read.servers[1].read_url = "https://evil-proxy.tld/locks".into();
+        assert_eq!(
+            tampered_read.validate(),
+            Err("invalid server locator_sig delegation signature")
+        );
+        assert_eq!(
+            tampered_read.verify_anchor_id(&anchor_id),
+            Err("invalid server locator_sig delegation signature")
+        );
+
+        // 2. Non-loopback http://, credentials in URL, whitespace/control chars, and locator_issued_at == 0 rejected even if signed.
+        let admin_sk = SigningKey::from_bytes(&[1; 32]);
+        for (bad_url, expected_err) in [
+            ("http://evil.example/sync.php", "invalid server write_url locator"),
+            ("https://user:pass@s1.example/sync.php", "invalid server write_url locator"),
+            ("https://s1.example/sync.php?a=1 2", "invalid server write_url locator"),
+        ] {
+            let mut bad = m1.clone();
+            bad.servers[0].write_url = bad_url.into();
+            let msg = crate::crypto::format_lock_delegate_message(
+                &bad.servers[0].admin_pub,
+                &bad.servers[0].lock_pub,
+                &bad.servers[0].write_url,
+                &bad.servers[0].read_url,
+                bad.servers[0].locator_issued_at,
+            );
+            bad.servers[0].locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
+            assert_eq!(
+                bad.validate(),
+                Err(expected_err),
+                "invalid locator URL must be rejected: {bad_url}"
+            );
+        }
+
+        let mut zero_ts = m1.clone();
+        zero_ts.servers[0].locator_issued_at = 0;
+        let msg0 = crate::crypto::format_lock_delegate_message(
+            &zero_ts.servers[0].admin_pub,
+            &zero_ts.servers[0].lock_pub,
+            &zero_ts.servers[0].write_url,
+            &zero_ts.servers[0].read_url,
+            0,
+        );
+        zero_ts.servers[0].locator_sig = admin_sk.sign(msg0.as_bytes()).to_bytes();
+        assert_eq!(
+            zero_ts.validate(),
+            Err("server locator_issued_at must be positive")
+        );
+    }
+
+    #[test]
+    fn test_merge_same_revision_locators_handles_parallel_moves_and_rejects_stale_or_invalid() {
+        let mut base = sample_manifest();
+        let cand_s1_newer = {
+            let mut c = base.clone();
+            let admin_sk_1 = SigningKey::from_bytes(&[1; 32]);
+            c.servers[0].write_url = "https://moved-1.example/sync.php".into();
+            c.servers[0].locator_issued_at += 100;
+            let msg = crate::crypto::format_lock_delegate_message(
+                &c.servers[0].admin_pub,
+                &c.servers[0].lock_pub,
+                &c.servers[0].write_url,
+                &c.servers[0].read_url,
+                c.servers[0].locator_issued_at,
+            );
+            c.servers[0].locator_sig = admin_sk_1.sign(msg.as_bytes()).to_bytes();
+            c
+        };
+        let cand_s2_newer = {
+            let mut c = base.clone();
+            let admin_sk_2 = SigningKey::from_bytes(&[2; 32]);
+            c.servers[1].write_url = "https://moved-2.example/sync.php".into();
+            c.servers[1].locator_issued_at += 50; // Note: smaller than S1's +100, yet newer for S2!
+            let msg = crate::crypto::format_lock_delegate_message(
+                &c.servers[1].admin_pub,
+                &c.servers[1].lock_pub,
+                &c.servers[1].write_url,
+                &c.servers[1].read_url,
+                c.servers[1].locator_issued_at,
+            );
+            c.servers[1].locator_sig = admin_sk_2.sign(msg.as_bytes()).to_bytes();
+            c
+        };
+
+        assert!(base.merge_same_revision_locators(&cand_s1_newer).unwrap());
+        assert_eq!(base.servers[0].write_url, "https://moved-1.example/sync.php");
+
+        // Merging cand_s2_newer must update S2 without clobbering S1 back to its older URL!
+        assert!(base.merge_same_revision_locators(&cand_s2_newer).unwrap());
+        assert_eq!(base.servers[0].write_url, "https://moved-1.example/sync.php");
+        assert_eq!(base.servers[1].write_url, "https://moved-2.example/sync.php");
+
+        // Re-merging older/identical locators returns Ok(false)
+        assert!(!base.merge_same_revision_locators(&cand_s1_newer).unwrap());
+
+        // Unsigned tampered candidate fails Err
+        let mut bad = base.clone();
+        bad.servers[0].write_url = "https://attacker.tld/sync.php".into();
+        assert_eq!(
+            base.merge_same_revision_locators(&bad),
+            Err("invalid server locator_sig delegation signature")
+        );
+
+        // Identity or history (issued_at_ms / migration_chain) mismatch fails Err
+        let mut wrong_identity = base.clone();
+        wrong_identity.servers[0].nominated_by = NominatedBy::Guarantor(0);
+        assert_eq!(
+            base.merge_same_revision_locators(&wrong_identity),
+            Err("candidate manifest does not match local manifest revision history")
+        );
+        let mut wrong_issued_at = base.clone();
+        wrong_issued_at.issued_at_ms += 1_000;
+        assert_eq!(
+            base.merge_same_revision_locators(&wrong_issued_at),
+            Err("candidate manifest does not match local manifest revision history")
+        );
     }
 
     #[test]

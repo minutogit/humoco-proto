@@ -1207,13 +1207,7 @@ pub fn verify_anchor_manifest_chain(
         current = next;
     }
 
-    if current.revision != manifest.revision
-        || current.threshold != manifest.threshold
-        || current.servers != manifest.servers
-        || current.successors != manifest.successors
-        || current.authority != manifest.authority
-        || current.retain_until_quarter != manifest.retain_until_quarter
-    {
+    if !current.same_identity(manifest) {
         return Err("manifest header fields do not match end of verified migration_chain");
     }
 
@@ -1346,12 +1340,27 @@ mod tests {
     fn make_server(seed: u8, role: NominatedBy) -> (ServerEntry, SigningKey, SigningKey) {
         let admin_sk = SigningKey::from_bytes(&[seed; 32]);
         let lock_sk = SigningKey::from_bytes(&[seed.wrapping_add(100); 32]);
+        let admin_pub = admin_sk.verifying_key().to_bytes();
+        let lock_pub = lock_sk.verifying_key().to_bytes();
+        let write_url = format!("https://s{seed}.example/sync.php");
+        let read_url = format!("https://s{seed}.example/locks");
+        let locator_issued_at = 1_794_916_800;
+        let msg = crate::crypto::format_lock_delegate_message(
+            &admin_pub,
+            &lock_pub,
+            &write_url,
+            &read_url,
+            locator_issued_at,
+        );
+        let locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
         let entry = ServerEntry {
-            write_url: format!("https://s{seed}.example/sync.php"),
-            read_url: format!("https://s{seed}.example/locks"),
-            admin_pub: admin_sk.verifying_key().to_bytes(),
-            lock_pub: lock_sk.verifying_key().to_bytes(),
+            write_url,
+            read_url,
+            admin_pub,
+            lock_pub,
             nominated_by: role,
+            locator_issued_at,
+            locator_sig,
         };
         (entry, lock_sk, admin_sk)
     }

@@ -422,6 +422,100 @@ pub fn verify_ed25519_strict(pubkey: &[u8; 32], message: &[u8], sig: &[u8; 64]) 
     vk.verify_strict(message, &signature).is_ok()
 }
 
+/// Validates a Sync-Lock locator URL (`SPEC.md` §6.1 / §6.3):
+/// requires `https://` with a non-empty host, or `http://` strictly for loopback hosts
+/// (`127.0.0.1`, `localhost`, `[::1]`), with no embedded credentials (`@`), whitespace,
+/// or control characters, and byte length `1..=crate::manifest::MAX_SERVER_URL_LEN`.
+pub fn is_valid_locator_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > crate::manifest::MAX_SERVER_URL_LEN
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let (is_https, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return false;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    let (host, port_part) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let host = &authority[..=end];
+        let tail = &authority[end + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (host, port)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+
+    if host.is_empty() || (host.starts_with('[') && host.len() <= 2) {
+        return false;
+    }
+    if let Some(p) = port_part {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+
+    if is_https {
+        true
+    } else {
+        let host_lower = host.to_ascii_lowercase();
+        matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+    }
+}
+
+/// Formats the canonical `HUMOCO-LOCK-DELEGATE-V1` payload from hex-encoded public keys (`SPEC.md` §6.1).
+pub fn format_lock_delegate_hex_message(
+    admin_pub_hex: &str,
+    lock_pub_hex: &str,
+    write_url: &str,
+    read_url: &str,
+    issued_at: u64,
+) -> String {
+    format!(
+        "HUMOCO-LOCK-DELEGATE-V1\n{}\n{}\n{}\n{}\n{}",
+        admin_pub_hex, lock_pub_hex, write_url, read_url, issued_at
+    )
+}
+
+/// Formats the canonical `HUMOCO-LOCK-DELEGATE-V1` payload signed by `S.admin_pub` (`SPEC.md` §6.1)
+/// to bind `(write_url, read_url, issued_at)` to `(admin_pub, lock_pub)`.
+pub fn format_lock_delegate_message(
+    admin_pub: &[u8; 32],
+    lock_pub: &[u8; 32],
+    write_url: &str,
+    read_url: &str,
+    issued_at: u64,
+) -> String {
+    format_lock_delegate_hex_message(
+        &hex::encode(admin_pub),
+        &hex::encode(lock_pub),
+        write_url,
+        read_url,
+        issued_at,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

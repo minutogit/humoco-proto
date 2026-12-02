@@ -1,0 +1,29 @@
+# .cargo/mutants.toml
+# Focused, warm-cache mutation testing config for humoco-proto.
+# Docs: https://mutants.rs/
+
+test_tool = "nextest"
+profile = "mutants"
+additional_cargo_args = ["--offline"]
+additional_cargo_test_args = ["--test-threads", "8"]
+cap_lints = true
+minimum_test_timeout = 15.0
+timeout_multiplier = 3.0
+
+skip_calls = [
+    "with_capacity",
+    "debug",
+    "info",
+    "warn",
+    "error",
+    "trace",
+    "eprintln",
+    "println",
+]
+
+exclude_re = [
+    "impl Drop for .*",
+    "::drop\\b",
+    "impl.*fmt::(Debug|Display) for .*",
+    "\\btests::",
+]

@@ -23,10 +23,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub enum ProposalInitiator {
     /// Voucher creator signed with `creator_mig_sk`.
     Creator,
-    /// Guarantor at `guarantor_index` in `AnchorAuthority::guarantor_mig_pubs` after 30d creator inactivity.
-    Guarantor {
-        /// Index into `AnchorAuthority::guarantor_mig_pubs`.
-        guarantor_index: u8,
+    /// Co-signer at `cosigner_index` in `AnchorAuthority::cosigner_mig_pubs` after 30d creator inactivity.
+    Cosigner {
+        /// Index into `AnchorAuthority::cosigner_mig_pubs`.
+        cosigner_index: u8,
     },
     /// Any voucher holder promoting pre-declared `successors` matching the failed slot's `NominatedBy`.
     HolderStandby,
@@ -36,20 +36,20 @@ impl ProposalInitiator {
     fn write_canonical(&self, out: &mut Vec<u8>) {
         match *self {
             Self::Creator => out.push(0x00),
-            Self::Guarantor { guarantor_index } => {
+            Self::Cosigner { cosigner_index } => {
                 out.push(0x01);
-                out.push(guarantor_index);
+                out.push(cosigner_index);
             }
             Self::HolderStandby => out.push(0x02),
         }
     }
 }
 
-/// Optional co-signature by a guarantor approving changes to its nominated seat(s).
+/// Optional co-signature by a co-signer approving changes to its nominated seat(s).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuarantorCosig {
-    /// Index into `AnchorAuthority::guarantor_mig_pubs`.
-    pub guarantor_index: u8,
+pub struct CosignerCosig {
+    /// Index into `AnchorAuthority::cosigner_mig_pubs`.
+    pub cosigner_index: u8,
     /// Ed25519 signature over [`MigrationProposal::core_digest`].
     #[serde(with = "serde_hex_64")]
     pub sig: [u8; 64],
@@ -58,8 +58,8 @@ pub struct GuarantorCosig {
 /// Result of checking [`verify_nomination_binding`] on a rotation proposal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NominationCheckOutcome {
-    /// `true` if any `Guarantor(i)` slot had to be shrunk without co-signature / standby replacement.
-    pub guarantor_protection_reduced: bool,
+    /// `true` if any `Cosigner(i)` slot had to be shrunk without co-signature / standby replacement.
+    pub cosigner_protection_reduced: bool,
 }
 
 /// Proposal transitioning an anchor set from `from_rev` to `to_rev = from_rev + 1`.
@@ -82,13 +82,13 @@ pub struct MigrationProposal {
     pub retain_until_quarter: u16,
     /// Proposal creation timestamp in UTC Unix seconds (starts the 72h timelock).
     pub proposed_at: u64,
-    /// Role initiating the rotation (`Creator`, `Guarantor`, or `HolderStandby`).
+    /// Role initiating the rotation (`Creator`, `Cosigner`, or `HolderStandby`).
     pub initiator: ProposalInitiator,
     /// Proposer Ed25519 signature over [`Self::core_digest`]; `None` iff `HolderStandby`.
     #[serde(with = "serde_hex_opt_64")]
     pub proposer_sig: Option<[u8; 64]>,
-    /// Optional guarantor co-signatures over [`Self::core_digest`].
-    pub guarantor_cosigs: Vec<GuarantorCosig>,
+    /// Optional co-signer co-signatures over [`Self::core_digest`].
+    pub cosigner_cosigs: Vec<CosignerCosig>,
 }
 
 impl MigrationProposal {
@@ -103,7 +103,7 @@ impl MigrationProposal {
     }
 
     /// Computes the canonical `HUMOCO_MIGRATION_PROP_V1` SHA-256 digest covering all
-    /// proposal parameters and `initiator`, signed by `proposer_sig` and `guarantor_cosigs`.
+    /// proposal parameters and `initiator`, signed by `proposer_sig` and `cosigner_cosigs`.
     pub fn core_digest(&self) -> Result<[u8; 32], &'static str> {
         if self.proposed_at == 0 {
             return Err("proposal timestamp must be positive");
@@ -153,12 +153,12 @@ impl MigrationProposal {
             return Err("proposal must preserve retain_until_quarter");
         }
         let committee = self.new_committee()?;
-        let guarantor_count = prev_manifest.authority.guarantor_mig_pubs.len();
+        let cosigner_count = prev_manifest.authority.cosigner_mig_pubs.len();
         for server in &self.new_servers {
-            server.validate(guarantor_count)?;
+            server.validate(cosigner_count)?;
         }
         for (i, succ) in self.new_successors.iter().enumerate() {
-            succ.validate(guarantor_count)?;
+            succ.validate(cosigner_count)?;
             if committee.contains(&succ.lock_pub) {
                 return Err("proposal successor lock_pub already in active new_servers");
             }
@@ -180,38 +180,38 @@ impl MigrationProposal {
                     return Err("invalid creator proposer_sig");
                 }
             }
-            ProposalInitiator::Guarantor { guarantor_index } => {
+            ProposalInitiator::Cosigner { cosigner_index } => {
                 let sig = self
                     .proposer_sig
-                    .ok_or("guarantor proposal requires proposer_sig")?;
+                    .ok_or("cosigner proposal requires proposer_sig")?;
                 let g_pub = prev_manifest
                     .authority
-                    .guarantor_mig_pubs
-                    .get(usize::from(guarantor_index))
-                    .ok_or("guarantor_index out of range")?;
+                    .cosigner_mig_pubs
+                    .get(usize::from(cosigner_index))
+                    .ok_or("cosigner_index out of range")?;
                 if !verify_ed25519_strict(g_pub, &digest, &sig) {
-                    return Err("invalid guarantor proposer_sig");
+                    return Err("invalid cosigner proposer_sig");
                 }
             }
             ProposalInitiator::HolderStandby => {
-                if self.proposer_sig.is_some() || !self.guarantor_cosigs.is_empty() {
+                if self.proposer_sig.is_some() || !self.cosigner_cosigs.is_empty() {
                     return Err("holder standby proposal must not carry authority signatures");
                 }
             }
         }
 
         let mut seen_cosig_idx = HashSet::new();
-        for cosig in &self.guarantor_cosigs {
-            if !seen_cosig_idx.insert(cosig.guarantor_index) {
-                return Err("duplicate guarantor cosig");
+        for cosig in &self.cosigner_cosigs {
+            if !seen_cosig_idx.insert(cosig.cosigner_index) {
+                return Err("duplicate cosigner cosig");
             }
             let g_pub = prev_manifest
                 .authority
-                .guarantor_mig_pubs
-                .get(usize::from(cosig.guarantor_index))
-                .ok_or("guarantor cosig index out of range")?;
+                .cosigner_mig_pubs
+                .get(usize::from(cosig.cosigner_index))
+                .ok_or("cosigner cosig index out of range")?;
             if !verify_ed25519_strict(g_pub, &digest, &cosig.sig) {
-                return Err("invalid guarantor cosig");
+                return Err("invalid cosigner cosig");
             }
         }
 
@@ -255,10 +255,10 @@ pub fn is_pure_committee_growth(
 ///
 /// - A `HolderStandby` proposal may only swap active slots with the next declared standby
 ///   successor of the same `NominatedBy` origin while leaving threshold and committee size intact.
-/// - A `Guarantor(i)` seat cannot be reassigned to an unendorsed server or replaced by a creator
-///   server unless guarantor `i` co-signed or a declared `Guarantor(i)` successor is promoted
+/// - A `Cosigner(i)` seat cannot be reassigned to an unendorsed server or replaced by a creator
+///   server unless co-signer `i` co-signed or a declared `Cosigner(i)` successor is promoted
 ///   in declaration order; if no successors remain, the seat may only shrink (flagging
-///   `guarantor_protection_reduced`) without increasing creator-seat count.
+///   `cosigner_protection_reduced`) without increasing creator-seat count.
 pub fn verify_nomination_binding(
     prev_manifest: &AnchorManifest,
     proposal: &MigrationProposal,
@@ -290,28 +290,28 @@ pub fn verify_nomination_binding(
             return Err("holder standby rotation must remove exactly the promoted successors");
         }
         return Ok(NominationCheckOutcome {
-            guarantor_protection_reduced: false,
+            cosigner_protection_reduced: false,
         });
     }
 
-    let mut signed_guarantors = HashSet::new();
-    if let ProposalInitiator::Guarantor { guarantor_index } = proposal.initiator {
-        signed_guarantors.insert(guarantor_index);
+    let mut signed_cosigners = HashSet::new();
+    if let ProposalInitiator::Cosigner { cosigner_index } = proposal.initiator {
+        signed_cosigners.insert(cosigner_index);
     }
-    for cosig in &proposal.guarantor_cosigs {
-        signed_guarantors.insert(cosig.guarantor_index);
+    for cosig in &proposal.cosigner_cosigs {
+        signed_cosigners.insert(cosig.cosigner_index);
     }
 
     let creator_signed = matches!(proposal.initiator, ProposalInitiator::Creator);
     let mut reduced = false;
-    let mut all_guarantors_signed = true;
+    let mut all_cosigners_signed = true;
 
-    for idx_usize in 0..prev_manifest.authority.guarantor_mig_pubs.len() {
-        let g_idx = u8::try_from(idx_usize).map_err(|_| "guarantor count overflow")?;
-        let role = NominatedBy::Guarantor(g_idx);
-        let role_signed = signed_guarantors.contains(&g_idx);
+    for idx_usize in 0..prev_manifest.authority.cosigner_mig_pubs.len() {
+        let g_idx = u8::try_from(idx_usize).map_err(|_| "cosigner count overflow")?;
+        let role = NominatedBy::Cosigner(g_idx);
+        let role_signed = signed_cosigners.contains(&g_idx);
         if !role_signed {
-            all_guarantors_signed = false;
+            all_cosigners_signed = false;
         }
         if role_signed {
             continue;
@@ -340,21 +340,21 @@ pub fn verify_nomination_binding(
         .filter(|s| s.nominated_by == NominatedBy::Creator)
         .count();
 
-    if !all_guarantors_signed
-        && !prev_manifest.authority.guarantor_mig_pubs.is_empty()
+    if !all_cosigners_signed
+        && !prev_manifest.authority.cosigner_mig_pubs.is_empty()
         && new_creator_cnt > prev_creator_cnt
     {
-        return Err("cannot expand creator-nominated seats without all guarantors co-signing");
+        return Err("cannot expand creator-nominated seats without all cosigners co-signing");
     }
 
-    if !all_guarantors_signed
-        && !prev_manifest.authority.guarantor_mig_pubs.is_empty()
+    if !all_cosigners_signed
+        && !prev_manifest.authority.cosigner_mig_pubs.is_empty()
         && proposal.new_threshold < prev_manifest.threshold
     {
-        return Err("cannot reduce committee threshold without all guarantors co-signing");
+        return Err("cannot reduce committee threshold without all cosigners co-signing");
     }
 
-    if prev_manifest.authority.guarantor_mig_pubs.is_empty()
+    if prev_manifest.authority.cosigner_mig_pubs.is_empty()
         && prev_manifest.threshold >= 2
         && proposal.new_threshold < 2
     {
@@ -362,7 +362,7 @@ pub fn verify_nomination_binding(
     }
 
     Ok(NominationCheckOutcome {
-        guarantor_protection_reduced: reduced,
+        cosigner_protection_reduced: reduced,
     })
 }
 
@@ -427,7 +427,7 @@ fn check_unsigned_role_servers_and_successors(
         if !remaining_succ.is_empty() {
             return Err("cannot shrink nominator seat while unused standby successors remain");
         }
-        if matches!(role, NominatedBy::Guarantor(_)) {
+        if matches!(role, NominatedBy::Cosigner(_)) {
             *reduced_flag = true;
         }
     }
@@ -445,7 +445,7 @@ pub struct MigrationVeto {
     /// `proposal.core_digest()` being vetoed.
     #[serde(with = "serde_hex_32")]
     pub proposal_hash: [u8; 32],
-    /// Public key (`creator_mig_pub` or `guarantor_mig_pubs[i]`) signing the veto.
+    /// Public key (`creator_mig_pub` or `cosigner_mig_pubs[i]`) signing the veto.
     #[serde(with = "serde_hex_32")]
     pub vetoer_pub: [u8; 32],
     /// Timestamp of veto creation in UTC Unix seconds.
@@ -479,22 +479,22 @@ impl MigrationVeto {
             return Err("veto timestamp must be positive");
         }
         let is_creator = self.vetoer_pub == authority.creator_mig_pub;
-        let guarantor_idx = authority
-            .guarantor_mig_pubs
+        let cosigner_idx = authority
+            .cosigner_mig_pubs
             .iter()
             .position(|g| *g == self.vetoer_pub)
             .map(|i| i as u8);
-        if !is_creator && guarantor_idx.is_none() {
+        if !is_creator && cosigner_idx.is_none() {
             return Err("vetoer_pub is not an authority in manifest");
         }
         match *proposer_initiator {
             ProposalInitiator::Creator if is_creator => {
                 return Err("creator cannot veto creator's own proposal");
             }
-            ProposalInitiator::Guarantor { guarantor_index }
-                if guarantor_idx == Some(guarantor_index) =>
+            ProposalInitiator::Cosigner { cosigner_index }
+                if cosigner_idx == Some(cosigner_index) =>
             {
-                return Err("guarantor cannot veto guarantor's own proposal");
+                return Err("cosigner cannot veto cosigner's own proposal");
             }
             _ => {}
         }
@@ -506,7 +506,7 @@ impl MigrationVeto {
     }
 }
 
-/// Signed creator liveness proof resetting the 30-day guarantor takeover timer (`SPEC.md` §6.10).
+/// Signed creator liveness proof resetting the 30-day co-signer takeover timer (`SPEC.md` §6.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatorHeartbeat {
     /// Anchor set ID.
@@ -625,6 +625,9 @@ pub struct FreezeSnapshot {
     /// Commitment over all entries and conflicts via [`compute_freeze_state_hash`].
     #[serde(with = "serde_hex_32")]
     pub state_hash: [u8; 32],
+    /// Optional single-voucher root slot binding persisted on the frozen bucket.
+    #[serde(default, with = "serde_hex_opt_32")]
+    pub bound_root_slot: Option<[u8; 32]>,
     /// `true` once locked permanently to a valid `proposal_hash`, `false` for temporary pre-proposal freeze.
     pub permanent: bool,
     /// Core digest of the bound [`MigrationProposal`], `Some` iff `permanent == true`.
@@ -654,6 +657,13 @@ impl FreezeSnapshot {
         hasher.update(self.write_seq.to_le_bytes());
         hasher.update(self.bucket_head);
         hasher.update(self.state_hash);
+        match self.bound_root_slot {
+            Some(slot) => {
+                hasher.update([1u8]);
+                hasher.update(slot);
+            }
+            None => hasher.update([0u8]),
+        }
         hasher.update([if self.permanent { 1 } else { 0 }]);
         match self.proposal_hash {
             Some(ph) => {
@@ -673,6 +683,9 @@ impl FreezeSnapshot {
         if self.frozen_at == 0 || self.from_rev == 0 {
             return false;
         }
+        if self.bound_root_slot == Some([0u8; 32]) {
+            return false;
+        }
         if self.permanent && (self.proposal_hash.is_none() || self.expires_at.is_some()) {
             return false;
         }
@@ -686,7 +699,7 @@ impl FreezeSnapshot {
         verify_ed25519_strict(&self.lock_pub, &digest, &self.sig)
     }
 
-    /// Verifies signature and checks that `state_hash` commits to `entries` and `conflicts`.
+    /// Verifies signature, `bound_root_slot` constraint on `depth == 0` entries, and `state_hash`.
     pub fn verify_with_entries(
         &self,
         entries: &[LockEntry],
@@ -694,6 +707,13 @@ impl FreezeSnapshot {
     ) -> Result<(), &'static str> {
         if !self.verify() {
             return Err("invalid FreezeSnapshot signature or metadata");
+        }
+        if let Some(brs) = self.bound_root_slot {
+            for e in entries.iter().chain(conflicts.iter().flatten()) {
+                if e.depth == 0 && e.slot != brs {
+                    return Err("FreezeSnapshot contains depth-0 entry outside bound_root_slot");
+                }
+            }
         }
         let expected =
             compute_freeze_state_hash(&self.anchor_id, self.from_rev, entries, conflicts)?;
@@ -731,6 +751,8 @@ pub struct ResolvedImportUnion {
     pub slots: BTreeMap<[u8; 32], ResolvedSlot>,
     /// Unambiguous `(parent_slot, output_branch) -> slot` claims across single & conflict parents.
     pub output_claims: BTreeMap<([u8; 32], u8), [u8; 32]>,
+    /// Reconciled single-voucher root slot binding (`Some` iff the frozen bucket was bound).
+    pub bound_root_slot: Option<[u8; 32]>,
     /// Deterministic SHA-256 commitment (`HUMOCO_IMPORT_STATE_V1`) signed inside [`ImportAck`].
     pub imported_state_hash: [u8; 32],
 }
@@ -756,6 +778,7 @@ pub fn resolve_import_union(
 
     let mut seen_servers = HashSet::new();
     let mut candidate_entries: BTreeMap<[u8; 32], BTreeMap<[u8; 32], LockEntry>> = BTreeMap::new();
+    let mut resolved_bound_root: Option<[u8; 32]> = None;
 
     for export in exports {
         let snap = &export.snapshot;
@@ -773,6 +796,15 @@ pub fn resolve_import_union(
         }
         if !seen_servers.insert(snap.lock_pub) {
             return Err("duplicate freeze snapshot from same server");
+        }
+        if let Some(snap_brs) = snap.bound_root_slot {
+            match resolved_bound_root {
+                Some(prev_brs) if prev_brs != snap_brs => {
+                    return Err("conflicting bound_root_slot across freeze snapshots");
+                }
+                None => resolved_bound_root = Some(snap_brs),
+                _ => {}
+            }
         }
 
         let mut decoded_entries = Vec::with_capacity(export.entries.len());
@@ -814,10 +846,17 @@ pub fn resolve_import_union(
     ordered.sort_by_key(|(d, s, _)| (*d, *s));
 
     let mut verified_slots: BTreeMap<[u8; 32], Vec<LockEntry>> = BTreeMap::new();
+    let mut has_root_entry = false;
     for (_d, slot, entries) in ordered {
         let mut valid_list = Vec::with_capacity(entries.len());
         for entry in entries {
             if entry.depth == 0 {
+                has_root_entry = true;
+                if let Some(brs) = resolved_bound_root {
+                    if entry.slot != brs {
+                        return Err("imported depth-0 entry does not match bound_root_slot");
+                    }
+                }
                 entry.verify_entry(
                     anchor_id,
                     &active_manifest.authority.creator_mig_pub,
@@ -849,6 +888,13 @@ pub fn resolve_import_union(
         }
         valid_list.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
         verified_slots.insert(slot, valid_list);
+    }
+
+    if !active_manifest.authority.cosigner_mig_pubs.is_empty()
+        && has_root_entry
+        && resolved_bound_root.is_none()
+    {
+        return Err("cosigner-anchored import with root entries requires bound_root_slot");
     }
 
     // Resolve conflicts per slot using verified QuorumCertificates across historical committees.
@@ -889,10 +935,12 @@ pub fn resolve_import_union(
         }
     }
 
-    let imported_state_hash = compute_import_union_state_hash(anchor_id, proposal.to_rev, &slots)?;
+    let imported_state_hash =
+        compute_import_union_state_hash(anchor_id, proposal.to_rev, resolved_bound_root, &slots)?;
     Ok(ResolvedImportUnion {
         slots,
         output_claims,
+        bound_root_slot: resolved_bound_root,
         imported_state_hash,
     })
 }
@@ -920,12 +968,20 @@ fn record_output_claim(
 pub fn compute_import_union_state_hash(
     anchor_id: &[u8; 32],
     to_rev: u64,
+    bound_root_slot: Option<[u8; 32]>,
     slots: &BTreeMap<[u8; 32], ResolvedSlot>,
 ) -> Result<[u8; 32], &'static str> {
     let mut hasher = Sha256::new();
     hasher.update(IMPORT_UNION_STATE_DOMAIN);
     hasher.update(anchor_id);
     hasher.update(to_rev.to_le_bytes());
+    match bound_root_slot {
+        Some(slot) => {
+            hasher.update([1u8]);
+            hasher.update(slot);
+        }
+        None => hasher.update([0u8]),
+    }
     hasher.update(u64::try_from(slots.len()).unwrap_or(u64::MAX).to_le_bytes());
     for (slot, resolved) in slots {
         hasher.update(slot);
@@ -1143,7 +1199,7 @@ impl MigrationCert {
             issued_at_ms: self.proposal.proposed_at.saturating_mul(1_000),
             retain_until_quarter: prev_manifest.retain_until_quarter,
         };
-        Ok((next_manifest, binding.guarantor_protection_reduced))
+        Ok((next_manifest, binding.cosigner_protection_reduced))
     }
 }
 
@@ -1152,8 +1208,8 @@ impl MigrationCert {
 pub struct ChainVerificationReport {
     /// Verified immutable Genesis revision-1 `anchor_id`.
     pub anchor_id: [u8; 32],
-    /// `true` if any rotation shrunk a guarantor slot without co-signature / replacement.
-    pub guarantor_protection_reduced: bool,
+    /// `true` if any rotation shrunk a co-signer slot without co-signature / replacement.
+    pub cosigner_protection_reduced: bool,
     /// Ordered valid `LockCommittee` snapshots across revisions `1..=manifest.revision`.
     pub historical_committees: Vec<LockCommittee>,
 }
@@ -1176,7 +1232,7 @@ pub fn verify_anchor_manifest_chain(
         }
         return Ok(ChainVerificationReport {
             anchor_id: rev1,
-            guarantor_protection_reduced: false,
+            cosigner_protection_reduced: false,
             historical_committees: vec![manifest.committee()?],
         });
     }
@@ -1213,7 +1269,7 @@ pub fn verify_anchor_manifest_chain(
 
     Ok(ChainVerificationReport {
         anchor_id,
-        guarantor_protection_reduced: reduced_any,
+        cosigner_protection_reduced: reduced_any,
         historical_committees,
     })
 }
@@ -1307,9 +1363,9 @@ impl SyncRevocationNotice {
     }
 }
 
-/// Checks if `signer_pub` belongs to `authority` as either creator or guarantor migration key.
+/// Checks if `signer_pub` belongs to `authority` as either creator or co-signer migration key.
 pub fn is_migration_authority_key(authority: &AnchorAuthority, signer_pub: &[u8; 32]) -> bool {
-    *signer_pub == authority.creator_mig_pub || authority.guarantor_mig_pubs.contains(signer_pub)
+    *signer_pub == authority.creator_mig_pub || authority.cosigner_mig_pubs.contains(signer_pub)
 }
 
 /// Deduplicates and validates canonical server entries by `lock_pub`.
@@ -1479,10 +1535,10 @@ mod tests {
         let creator_mig_sk = SigningKey::from_bytes(&[201; 32]);
         let g0_mig_sk = SigningKey::from_bytes(&[202; 32]);
         let (s1, sk1, _) = make_server(1, NominatedBy::Creator);
-        let (s2, sk2, _) = make_server(2, NominatedBy::Guarantor(0));
-        let (s3, _sk3, _) = make_server(3, NominatedBy::Guarantor(0));
+        let (s2, sk2, _) = make_server(2, NominatedBy::Cosigner(0));
+        let (s3, _sk3, _) = make_server(3, NominatedBy::Cosigner(0));
         let (s4, _sk4, _) = make_server(4, NominatedBy::Creator);
-        let (s5, sk5, _) = make_server(5, NominatedBy::Guarantor(0));
+        let (s5, sk5, _) = make_server(5, NominatedBy::Cosigner(0));
         let (s6_creator, sk6, _) = make_server(6, NominatedBy::Creator);
 
         let q = encode_quarter(2035, 4).unwrap();
@@ -1493,7 +1549,7 @@ mod tests {
             successors: vec![s4.clone(), s5.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                guarantor_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
+                cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_760_000_000_000,
@@ -1501,7 +1557,7 @@ mod tests {
         };
         let anchor_id = rev1.rev1_anchor_id().unwrap();
 
-        // Malicious Creator attempt to replace Guarantor(0) slot s3 with s6_creator -> REJECTED!
+        // Malicious Creator attempt to replace Cosigner(0) slot s3 with s6_creator -> REJECTED!
         let mut evil_prop = MigrationProposal {
             anchor_id,
             from_rev: 1,
@@ -1513,7 +1569,7 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         evil_prop.proposer_sig = Some(
             creator_mig_sk
@@ -1524,7 +1580,7 @@ mod tests {
             .verify_against_manifest(&anchor_id, &rev1)
             .is_err());
 
-        // Compromised creator proposal can be vetoed by Guarantor(0), while Creator cannot veto own proposal
+        // Compromised creator proposal can be vetoed by Cosigner(0), while Creator cannot veto own proposal
         let veto_by_creator = MigrationVeto {
             anchor_id,
             from_rev: 1,
@@ -1545,7 +1601,7 @@ mod tests {
             anchor_id,
             from_rev: 1,
             proposal_hash: evil_prop.core_digest().unwrap(),
-            vetoer_pub: rev1.authority.guarantor_mig_pubs[0],
+            vetoer_pub: rev1.authority.cosigner_mig_pubs[0],
             vetoed_at: 1_760_100_200,
             sig: [0; 64],
         };
@@ -1554,7 +1610,7 @@ mod tests {
             .verify(&rev1.authority, &evil_prop.initiator)
             .is_ok());
 
-        // Step 1 -> 2: Any holder promotes Guarantor(0) standby s5 to replace s3
+        // Step 1 -> 2: Any holder promotes Cosigner(0) standby s5 to replace s3
         let prop_rev2 = MigrationProposal {
             anchor_id,
             from_rev: 1,
@@ -1566,7 +1622,7 @@ mod tests {
             proposed_at: 1_760_200_000,
             initiator: ProposalInitiator::HolderStandby,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         let cert12 = build_cert(
             anchor_id,
@@ -1579,8 +1635,8 @@ mod tests {
         let (rev2, reduced12) = cert12.verify_step(&anchor_id, &rev1).unwrap();
         assert!(!reduced12);
 
-        // Step 2 -> 3: Creator drops lost Guarantor(0) slot s5 (no G0 successor remains)
-        // Must preserve threshold invariant, forbid Creator expansion, and flag guarantor_protection_reduced
+        // Step 2 -> 3: Creator drops lost Cosigner(0) slot s5 (no C0 successor remains)
+        // Must preserve threshold invariant, forbid Creator expansion, and flag cosigner_protection_reduced
         let mut prop_rev3 = MigrationProposal {
             anchor_id,
             from_rev: 2,
@@ -1592,7 +1648,7 @@ mod tests {
             proposed_at: 1_760_600_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         prop_rev3.proposer_sig = Some(
             creator_mig_sk
@@ -1610,7 +1666,7 @@ mod tests {
         let (rev3, reduced23) = cert23.verify_step(&anchor_id, &rev2).unwrap();
         assert!(reduced23);
 
-        // Step 3 -> 4: Creator swaps own server s1 -> s6_creator (G0 slot s2 intact!)
+        // Step 3 -> 4: Creator swaps own server s1 -> s6_creator (C0 slot s2 intact!)
         let mut prop_rev4 = MigrationProposal {
             anchor_id,
             from_rev: 3,
@@ -1622,7 +1678,7 @@ mod tests {
             proposed_at: 1_761_000_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         prop_rev4.proposer_sig = Some(
             creator_mig_sk
@@ -1641,7 +1697,7 @@ mod tests {
 
         let report = rev4.verify_anchor_id(&anchor_id).unwrap();
         assert_eq!(report.anchor_id, anchor_id);
-        assert!(report.guarantor_protection_reduced);
+        assert!(report.cosigner_protection_reduced);
         assert_eq!(report.historical_committees.len(), 4);
         assert!(rev4.effective_anchor_id().unwrap() == anchor_id);
     }
@@ -1662,7 +1718,7 @@ mod tests {
             successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                guarantor_mig_pubs: Vec::new(),
+                cosigner_mig_pubs: Vec::new(),
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_760_000_000_000,
@@ -1681,7 +1737,7 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::HolderStandby,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         let prop_hash = prop.core_digest().unwrap();
 
@@ -1702,6 +1758,7 @@ mod tests {
                 write_seq: entries.len() as u64,
                 bucket_head: [0x55; 32],
                 state_hash,
+                bound_root_slot: None,
                 permanent: true,
                 proposal_hash: Some(prop_hash),
                 frozen_at: 1_760_100_010,
@@ -1805,7 +1862,7 @@ mod tests {
     #[test]
     fn test_nomination_binding_ignores_locator_url_relocation() {
         let (s1, _, _) = make_server(1, NominatedBy::Creator);
-        let (s2, _, _) = make_server(2, NominatedBy::Guarantor(0));
+        let (s2, _, _) = make_server(2, NominatedBy::Cosigner(0));
         let (s3, _, _) = make_server(3, NominatedBy::Creator);
         let (s4, _, _) = make_server(4, NominatedBy::Creator);
         let creator_mig_sk = SigningKey::from_bytes(&[100; 32]);
@@ -1819,7 +1876,7 @@ mod tests {
             successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                guarantor_mig_pubs: vec![g0_mig_pub],
+                cosigner_mig_pubs: vec![g0_mig_pub],
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_760_000_000_000,
@@ -1842,11 +1899,11 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
         let outcome = verify_nomination_binding(&rev1, &prop).unwrap();
-        assert!(!outcome.guarantor_protection_reduced);
+        assert!(!outcome.cosigner_protection_reduced);
     }
 
     #[test]
@@ -1866,7 +1923,7 @@ mod tests {
             successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                guarantor_mig_pubs: Vec::new(),
+                cosigner_mig_pubs: Vec::new(),
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_760_000_000_000,
@@ -1884,7 +1941,7 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         grow_prop.proposer_sig = Some(
             creator_mig_sk
@@ -1904,7 +1961,7 @@ mod tests {
             successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                guarantor_mig_pubs: Vec::new(),
+                cosigner_mig_pubs: Vec::new(),
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_760_000_000_000,
@@ -1922,7 +1979,7 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         replace_prop.proposer_sig = Some(
             creator_mig_sk
@@ -1946,7 +2003,7 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         shrink_to_two.proposer_sig = Some(
             creator_mig_sk
@@ -1958,7 +2015,7 @@ mod tests {
             .verify_against_manifest(&aid_three, &rev1_three)
             .is_ok());
 
-        // Collapse 3(Q=2) -> 1(Q=1) with empty guarantor_mig_pubs MUST be rejected
+        // Collapse 3(Q=2) -> 1(Q=1) with empty cosigner_mig_pubs MUST be rejected
         let mut collapse_to_one = MigrationProposal {
             anchor_id: aid_three,
             from_rev: 1,
@@ -1970,7 +2027,7 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         collapse_to_one.proposer_sig = Some(
             creator_mig_sk
@@ -1985,9 +2042,9 @@ mod tests {
     }
 
     #[test]
-    fn test_nomination_binding_rejects_unconsented_threshold_reduction_with_guarantors() {
+    fn test_nomination_binding_rejects_unconsented_threshold_reduction_with_cosigners() {
         let (s1, _, _) = make_server(11, NominatedBy::Creator);
-        let (s2, _, _) = make_server(12, NominatedBy::Guarantor(0));
+        let (s2, _, _) = make_server(12, NominatedBy::Cosigner(0));
         let (s3, _, _) = make_server(13, NominatedBy::Creator);
         let creator_mig_sk = SigningKey::from_bytes(&[110; 32]);
         let g0_mig_sk = SigningKey::from_bytes(&[111; 32]);
@@ -1998,7 +2055,7 @@ mod tests {
             successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                guarantor_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
+                cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_760_000_000_000,
@@ -2017,16 +2074,126 @@ mod tests {
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
             proposer_sig: None,
-            guarantor_cosigs: Vec::new(),
+            cosigner_cosigs: Vec::new(),
         };
         prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
         let err = verify_nomination_binding(&rev1, &prop).unwrap_err();
         assert!(err.contains("reduce committee threshold"));
 
-        prop.guarantor_cosigs = vec![GuarantorCosig {
-            guarantor_index: 0,
+        prop.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 0,
             sig: g0_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes(),
         }];
         assert!(verify_nomination_binding(&rev1, &prop).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_import_union_bound_root_slot_enforcement_and_conflict_rejection() {
+        let creator_mig_sk = SigningKey::from_bytes(&[205; 32]);
+        let c0_mig_sk = SigningKey::from_bytes(&[206; 32]);
+        let (s1, sk1, _) = make_server(1, NominatedBy::Creator);
+        let (s2, sk2, _) = make_server(2, NominatedBy::Cosigner(0));
+        let (s3, sk3, _) = make_server(3, NominatedBy::Cosigner(0));
+        let (s4, _, _) = make_server(4, NominatedBy::Cosigner(0));
+        let q = encode_quarter(2035, 4).unwrap();
+
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            successors: vec![s4.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![c0_mig_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let prop = MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2, s4],
+            new_successors: Vec::new(),
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::HolderStandby,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        let prop_hash = prop.core_digest().unwrap();
+
+        let root_a = make_root_entry(anchor_id, &creator_mig_sk, 1, 11);
+        let root_b = make_root_entry(anchor_id, &creator_mig_sk, 2, 21);
+
+        let make_bound_snap = |sk: &SigningKey, entries: Vec<LockEntry>, brs: Option<[u8; 32]>| {
+            let state_hash = compute_freeze_state_hash(&anchor_id, 1, &entries, &[]).unwrap();
+            let mut snap = FreezeSnapshot {
+                anchor_id,
+                bucket: derive_bucket(&anchor_id, &sk.verifying_key().to_bytes()),
+                from_rev: 1,
+                retain_until_quarter: q,
+                write_seq: entries.len() as u64,
+                bucket_head: [0x55; 32],
+                state_hash,
+                bound_root_slot: brs,
+                permanent: true,
+                proposal_hash: Some(prop_hash),
+                frozen_at: 1_760_100_010,
+                expires_at: None,
+                lock_pub: sk.verifying_key().to_bytes(),
+                sig: [0; 64],
+            };
+            snap.sig = sk.sign(&snap.digest()).to_bytes();
+            SnapshotExport {
+                snapshot: snap,
+                entries: entries
+                    .into_iter()
+                    .map(|e| e.to_wire_hex().unwrap())
+                    .collect(),
+                conflicts: Vec::new(),
+            }
+        };
+
+        // 1. Conflicting bound_root_slot across snapshots rejected
+        let exp1 = make_bound_snap(&sk1, vec![root_a.clone()], Some(root_a.slot));
+        let exp2_conflict = make_bound_snap(&sk2, vec![root_b.clone()], Some(root_b.slot));
+        assert_eq!(
+            resolve_import_union(
+                &anchor_id,
+                &rev1,
+                &prop,
+                &[exp1.clone(), exp2_conflict],
+                &[],
+                0
+            )
+            .unwrap_err(),
+            "conflicting bound_root_slot across freeze snapshots"
+        );
+
+        // 2. Cosigner import with root entry but no bound_root_slot on any snapshot rejected
+        let exp1_unbound = make_bound_snap(&sk1, vec![root_a.clone()], None);
+        let exp2_unbound = make_bound_snap(&sk2, vec![], None);
+        assert_eq!(
+            resolve_import_union(
+                &anchor_id,
+                &rev1,
+                &prop,
+                &[exp1_unbound, exp2_unbound],
+                &[],
+                0
+            )
+            .unwrap_err(),
+            "cosigner-anchored import with root entries requires bound_root_slot"
+        );
+
+        // 3. Matching bound_root_slot + cold-empty None snapshot reconciles cleanly to Some(root_a.slot)
+        let exp3_empty = make_bound_snap(&sk3, vec![], None);
+        let ok_union =
+            resolve_import_union(&anchor_id, &rev1, &prop, &[exp1, exp3_empty], &[], 0).unwrap();
+        assert_eq!(ok_union.bound_root_slot, Some(root_a.slot));
     }
 }

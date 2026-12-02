@@ -40,7 +40,7 @@ pub const ROOT_MIG_AUTH_DOMAIN: &[u8] = b"HUMOCO_ROOT_MIG_AUTH_V1";
 /// Domain tag for per-hop `CausalOutputProof` signatures (`SPEC.md` §6.3).
 pub const CAUSAL_OUTPUT_DOMAIN: &[u8] = b"HUMOCO_CAUSAL_OUTPUT_V1";
 
-/// Domain tag for depth-progressive lock submission proof-of-work (`SPEC.md` §6.3).
+/// Domain tag for flat optional lock submission proof-of-work (`SPEC.md` §6.3).
 pub const LOCK_POW_DOMAIN: &[u8] = b"HUMOCO_LOCK_POW_V1";
 
 /// Domain tag for optional unauthenticated `GenesisTicket` proof-of-work (`SPEC.md` §6.5).
@@ -91,11 +91,11 @@ pub const MIGRATION_CERT_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_CERT_V1";
 /// Domain tag for creator `KeySuccessorAttestation` signatures (`SPEC.md` / Concept §5.5).
 pub const KEY_SUCCESSOR_DOMAIN: &[u8] = b"HUMOCO_KEY_SUCCESSOR_V1";
 
-/// Default baseline proof-of-work difficulty in leading zero bits for `POST ?lock`.
-pub const DEFAULT_LOCK_POW_BASE_BITS: u32 = 8;
+/// Default baseline proof-of-work difficulty in leading zero bits for `POST ?lock` (`0` = off).
+pub const DEFAULT_LOCK_POW_BASE_BITS: u32 = 0;
 
-/// Hard upper bound on depth-progressive lock proof-of-work difficulty in leading zero bits.
-pub const MAX_LOCK_POW_BITS: u32 = 24;
+/// Hard upper bound on flat lock proof-of-work difficulty in leading zero bits.
+pub const MAX_LOCK_POW_BITS: u32 = 16;
 
 /// Maximum age in seconds for an un-proposed pre-freeze (`1800 s` = 30 min, Concept §5.4 / `LÜCKE-04c`).
 pub const PRE_PROPOSAL_FREEZE_TTL_SECS: u64 = 1_800;
@@ -103,7 +103,7 @@ pub const PRE_PROPOSAL_FREEZE_TTL_SECS: u64 = 1_800;
 /// Mandatory proposal timelock in seconds allowing authority vetoes (`72 h`, Concept §5.4).
 pub const PROPOSAL_TIMELOCK_SECS: u64 = 72 * 3_600;
 
-/// Creator inactivity duration in seconds before guarantors may initiate rotation (`30 d`).
+/// Creator inactivity duration in seconds before co-signers may initiate rotation (`30 d`).
 pub const CREATOR_INACTIVITY_TAKEOVER_SECS: u64 = 30 * 86_400;
 
 /// Hard upper bound on `migration_chain` length to prevent unbounded manifest verification DoS.
@@ -215,13 +215,12 @@ pub fn derive_hop_aead_aad(
     aad
 }
 
-/// Computes the required leading zero bits for a lock entry at `depth` (`SPEC.md` §6.3).
+/// Computes the required flat leading zero bits for a lock entry (`SPEC.md` §6.3).
 ///
-/// Formula: `min(24, base_bits + (depth / 16) * 2)`.
-pub fn required_lock_pow_bits(base_bits: u32, depth: u32) -> u32 {
-    base_bits
-        .saturating_add((depth / 16).saturating_mul(2))
-        .min(MAX_LOCK_POW_BITS)
+/// Formula: `min(16, base_bits)`. Depth progression is intentionally disabled so `0`
+/// turns PoW off across all chain depths without freezing mobile/WASM clients.
+pub fn required_lock_pow_bits(base_bits: u32, _depth: u32) -> u32 {
+    base_bits.min(MAX_LOCK_POW_BITS)
 }
 
 /// Computes the 32-byte SHA-256 work digest for a `LockEntry` proof-of-work candidate (`SPEC.md` §6.3).
@@ -268,6 +267,9 @@ pub fn verify_lock_pow(
     pow_nonce: u64,
     required_bits: u32,
 ) -> bool {
+    if required_bits == 0 {
+        return true;
+    }
     let hash = compute_lock_pow_hash(slot, child_lock, depth, pow_nonce);
     check_pow_difficulty(&hash, required_bits)
 }
@@ -281,6 +283,9 @@ pub fn solve_lock_pow(
     start_nonce: u64,
     max_iterations: u64,
 ) -> Option<u64> {
+    if required_bits == 0 {
+        return Some(start_nonce);
+    }
     for i in 0..max_iterations {
         let nonce = start_nonce.wrapping_add(i);
         if verify_lock_pow(slot, child_lock, depth, nonce, required_bits) {
@@ -557,15 +562,20 @@ mod tests {
     }
 
     #[test]
-    fn test_progressive_lock_pow_and_ticket_pow() {
-        assert_eq!(required_lock_pow_bits(8, 0), 8);
-        assert_eq!(required_lock_pow_bits(8, 15), 8);
-        assert_eq!(required_lock_pow_bits(8, 16), 10);
-        assert_eq!(required_lock_pow_bits(8, 32), 12);
-        assert_eq!(required_lock_pow_bits(8, 10_000), 24);
+    fn test_flat_lock_pow_and_ticket_pow() {
+        assert_eq!(DEFAULT_LOCK_POW_BASE_BITS, 0);
+        assert_eq!(MAX_LOCK_POW_BITS, 16);
+        for depth in [0, 15, 16, 32, 128, 10_000] {
+            assert_eq!(required_lock_pow_bits(0, depth), 0);
+            assert_eq!(required_lock_pow_bits(8, depth), 8);
+            assert_eq!(required_lock_pow_bits(24, depth), 16);
+        }
 
         let slot = [0xAA; 32];
         let child = [0xBB; 32];
+        assert_eq!(solve_lock_pow(&slot, &child, 128, 0, 42, 1), Some(42));
+        assert!(verify_lock_pow(&slot, &child, 128, 42, 0));
+
         let nonce = solve_lock_pow(&slot, &child, 0, 8, 0, 100_000).expect("PoW 8 bits solves");
         assert!(verify_lock_pow(&slot, &child, 0, nonce, 8));
         assert!(!verify_lock_pow(&slot, &[0xBC; 32], 0, nonce, 8));

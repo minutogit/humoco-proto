@@ -5,7 +5,9 @@ use crate::crypto::{
 };
 use crate::retention::decode_quarter;
 use crate::rotation::{verify_anchor_manifest_chain, ChainVerificationReport, MigrationCert};
-use crate::types::{serde_hex_32, serde_hex_64, serde_hex_vec_32, LockCommittee, LockPubKey};
+use crate::types::{
+    serde_hex_32, serde_hex_64, serde_hex_opt_32, serde_hex_vec_32, LockCommittee, LockPubKey,
+};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,8 +15,8 @@ use sha2::{Digest, Sha256};
 /// Maximum UTF-8 byte length permitted for a server URL in `ServerEntry`.
 pub const MAX_SERVER_URL_LEN: usize = 2048;
 
-/// Maximum number of guarantors supported per voucher anchor manifest.
-pub const MAX_GUARANTORS: usize = 32;
+/// Maximum number of co-signers supported per voucher anchor manifest.
+pub const MAX_COSIGNERS: usize = 32;
 
 /// Role responsible for nominating a committee or successor server (`SPEC.md` §6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,8 +24,8 @@ pub const MAX_GUARANTORS: usize = 32;
 pub enum NominatedBy {
     /// Server slot nominated by the voucher creator.
     Creator,
-    /// Server slot nominated by guarantor `index` in `AnchorAuthority::guarantor_mig_pubs`.
-    Guarantor(u8),
+    /// Server slot nominated by co-signer `index` in `AnchorAuthority::cosigner_mig_pubs`.
+    Cosigner(u8),
 }
 
 impl NominatedBy {
@@ -31,7 +33,7 @@ impl NominatedBy {
     pub fn write_canonical(&self, out: &mut Vec<u8>) {
         match *self {
             Self::Creator => out.push(0x00),
-            Self::Guarantor(idx) => {
+            Self::Cosigner(idx) => {
                 out.push(0x01);
                 out.push(idx);
             }
@@ -63,8 +65,8 @@ pub struct ServerEntry {
 }
 
 impl ServerEntry {
-    /// Validates URL policies, key encodings, signed locator delegation, and guarantor index bounds.
-    pub fn validate(&self, guarantor_count: usize) -> Result<(), &'static str> {
+    /// Validates URL policies, key encodings, signed locator delegation, and co-signer index bounds.
+    pub fn validate(&self, cosigner_count: usize) -> Result<(), &'static str> {
         if !crate::crypto::is_valid_locator_url(&self.write_url) {
             return Err("invalid server write_url locator");
         }
@@ -90,9 +92,9 @@ impl ServerEntry {
         if !verify_ed25519_strict(&self.admin_pub, delegate_msg.as_bytes(), &self.locator_sig) {
             return Err("invalid server locator_sig delegation signature");
         }
-        if let NominatedBy::Guarantor(idx) = self.nominated_by {
-            if usize::from(idx) >= guarantor_count {
-                return Err("guarantor nomination index out of range");
+        if let NominatedBy::Cosigner(idx) = self.nominated_by {
+            if usize::from(idx) >= cosigner_count {
+                return Err("cosigner nomination index out of range");
             }
         }
         Ok(())
@@ -117,31 +119,31 @@ impl ServerEntry {
     }
 }
 
-/// Unlinkable per-anchor migration public keys for the creator and optional guarantors (`SPEC.md` §6.3).
+/// Unlinkable per-anchor migration public keys for the creator and optional co-signers (`SPEC.md` §6.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorAuthority {
     /// Creator unlinkable migration key (`creator_mig_pub`).
     #[serde(with = "serde_hex_32")]
     pub creator_mig_pub: [u8; 32],
-    /// Per-guarantor unlinkable migration keys, indexed identically to `NominatedBy::Guarantor(idx)`.
+    /// Per-cosigner unlinkable migration keys, indexed identically to `NominatedBy::Cosigner(idx)`.
     #[serde(with = "serde_hex_vec_32")]
-    pub guarantor_mig_pubs: Vec<[u8; 32]>,
+    pub cosigner_mig_pubs: Vec<[u8; 32]>,
 }
 
 impl AnchorAuthority {
-    /// Validates Ed25519 public key encodings and guarantor count limits.
+    /// Validates Ed25519 public key encodings and co-signer count limits.
     pub fn validate(&self) -> Result<(), &'static str> {
         if VerifyingKey::from_bytes(&self.creator_mig_pub).is_err() {
             return Err("invalid creator_mig_pub Ed25519 key");
         }
-        if self.guarantor_mig_pubs.len() > MAX_GUARANTORS {
-            return Err("too many guarantors");
+        if self.cosigner_mig_pubs.len() > MAX_COSIGNERS {
+            return Err("too many cosigners");
         }
-        for (i, g) in self.guarantor_mig_pubs.iter().enumerate() {
+        for (i, g) in self.cosigner_mig_pubs.iter().enumerate() {
             if VerifyingKey::from_bytes(g).is_err() {
-                return Err("invalid guarantor_mig_pub Ed25519 key");
+                return Err("invalid cosigner_mig_pub Ed25519 key");
             }
-            if *g == self.creator_mig_pub || self.guarantor_mig_pubs[..i].contains(g) {
+            if *g == self.creator_mig_pub || self.cosigner_mig_pubs[..i].contains(g) {
                 return Err("duplicate migration authority key");
             }
         }
@@ -164,7 +166,7 @@ pub struct AnchorManifest {
     pub servers: Vec<ServerEntry>,
     /// Pre-declared standby successor servers ordered per nominator.
     pub successors: Vec<ServerEntry>,
-    /// Creator and guarantor migration authorization public keys.
+    /// Creator and co-signer migration authorization public keys.
     pub authority: AnchorAuthority,
     /// Ordered migration certificates linking Genesis Revision 1 to `revision` (empty when `revision == 1`).
     pub migration_chain: Vec<MigrationCert>,
@@ -199,12 +201,12 @@ impl AnchorManifest {
         let committee = self.committee()?;
         committee.validate()?;
 
-        let guarantor_count = self.authority.guarantor_mig_pubs.len();
+        let cosigner_count = self.authority.cosigner_mig_pubs.len();
         for server in &self.servers {
-            server.validate(guarantor_count)?;
+            server.validate(cosigner_count)?;
         }
         for (i, succ) in self.successors.iter().enumerate() {
-            succ.validate(guarantor_count)?;
+            succ.validate(cosigner_count)?;
             if committee.contains(&succ.lock_pub) {
                 return Err("successor lock_pub already active in committee");
             }
@@ -231,7 +233,7 @@ impl AnchorManifest {
             let anchor_id = self.rev1_anchor_id()?;
             return Ok(ChainVerificationReport {
                 anchor_id,
-                guarantor_protection_reduced: false,
+                cosigner_protection_reduced: false,
                 historical_committees: vec![self.committee()?],
             });
         }
@@ -267,10 +269,10 @@ impl AnchorManifest {
         self.verify_chain_report().map(|r| r.historical_committees)
     }
 
-    /// Returns `true` if any migration along the verified chain reduced guarantor protection.
-    pub fn has_reduced_guarantor_protection(&self) -> Result<bool, &'static str> {
+    /// Returns `true` if any migration along the verified chain reduced co-signer protection.
+    pub fn has_reduced_cosigner_protection(&self) -> Result<bool, &'static str> {
         self.verify_chain_report()
-            .map(|r| r.guarantor_protection_reduced)
+            .map(|r| r.cosigner_protection_reduced)
     }
 
     /// Extracts the `LockCommittee` view (`members`, `threshold`) from `self.servers`.
@@ -311,10 +313,10 @@ impl AnchorManifest {
             succ.write_canonical(&mut buf);
         }
         buf.extend_from_slice(&self.authority.creator_mig_pub);
-        let g_count = u8::try_from(self.authority.guarantor_mig_pubs.len())
-            .map_err(|_| "guarantor count overflow")?;
+        let g_count = u8::try_from(self.authority.cosigner_mig_pubs.len())
+            .map_err(|_| "cosigner count overflow")?;
         buf.push(g_count);
-        for g in &self.authority.guarantor_mig_pubs {
+        for g in &self.authority.cosigner_mig_pubs {
             buf.extend_from_slice(g);
         }
         buf.extend_from_slice(&self.issued_at_ms.to_le_bytes());
@@ -392,6 +394,9 @@ pub struct GenesisTicket {
     /// Issuing server's Lock Channel public key (`S.lock_pub`).
     #[serde(with = "serde_hex_32")]
     pub lock_pub: LockPubKey,
+    /// Optional single-voucher binding (`derive_slot(anchor_id, init_ds_tag)`); mandatory for co-signed buckets.
+    #[serde(default, with = "serde_hex_opt_32")]
+    pub bound_root_slot: Option<[u8; 32]>,
     /// Server Ed25519 signature (`S.lock_sk`) over `GenesisTicket::digest()`.
     #[serde(with = "serde_hex_64")]
     pub sig: [u8; 64],
@@ -406,12 +411,22 @@ impl GenesisTicket {
         hasher.update(self.retain_until_quarter.to_le_bytes());
         hasher.update(self.issued_at.to_le_bytes());
         hasher.update(self.lock_pub);
+        match self.bound_root_slot {
+            Some(slot) => {
+                hasher.update([1u8]);
+                hasher.update(slot);
+            }
+            None => hasher.update([0u8]),
+        }
         hasher.finalize().into()
     }
 
-    /// Strictly verifies the server signature and retention quarter validity.
+    /// Strictly verifies the server signature, non-zero `bound_root_slot`, and retention quarter validity.
     pub fn verify(&self) -> bool {
         if self.issued_at == 0 || decode_quarter(self.retain_until_quarter).is_err() {
+            return false;
+        }
+        if self.bound_root_slot == Some([0u8; 32]) {
             return false;
         }
         let digest = self.digest();
@@ -465,13 +480,13 @@ mod tests {
             threshold: 2,
             servers: vec![
                 sample_server(1, NominatedBy::Creator),
-                sample_server(2, NominatedBy::Guarantor(0)),
-                sample_server(3, NominatedBy::Guarantor(0)),
+                sample_server(2, NominatedBy::Cosigner(0)),
+                sample_server(3, NominatedBy::Cosigner(0)),
             ],
-            successors: vec![sample_server(4, NominatedBy::Guarantor(0))],
+            successors: vec![sample_server(4, NominatedBy::Cosigner(0))],
             authority: AnchorAuthority {
                 creator_mig_pub,
-                guarantor_mig_pubs: vec![g0_mig_pub],
+                cosigner_mig_pubs: vec![g0_mig_pub],
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_794_916_800_000,
@@ -493,7 +508,7 @@ mod tests {
         m3.servers[1].nominated_by = NominatedBy::Creator;
         assert_ne!(id1, m3.rev1_anchor_id().unwrap());
 
-        // Invalid threshold / guarantor bounds rejected
+        // Invalid threshold / co-signer bounds rejected
         let mut bad_q = m1.clone();
         bad_q.threshold = 1; // 2*1 <= 3
         assert_eq!(
@@ -502,10 +517,10 @@ mod tests {
         );
 
         let mut bad_g = m1.clone();
-        bad_g.servers[1].nominated_by = NominatedBy::Guarantor(1);
+        bad_g.servers[1].nominated_by = NominatedBy::Cosigner(1);
         assert_eq!(
             bad_g.validate().unwrap_err(),
-            "guarantor nomination index out of range"
+            "cosigner nomination index out of range"
         );
 
         // JSON roundtrip preserves exact anchor_id
@@ -564,9 +579,18 @@ mod tests {
         // 2. Non-loopback http://, credentials in URL, whitespace/control chars, and locator_issued_at == 0 rejected even if signed.
         let admin_sk = SigningKey::from_bytes(&[1; 32]);
         for (bad_url, expected_err) in [
-            ("http://evil.example/sync.php", "invalid server write_url locator"),
-            ("https://user:pass@s1.example/sync.php", "invalid server write_url locator"),
-            ("https://s1.example/sync.php?a=1 2", "invalid server write_url locator"),
+            (
+                "http://evil.example/sync.php",
+                "invalid server write_url locator",
+            ),
+            (
+                "https://user:pass@s1.example/sync.php",
+                "invalid server write_url locator",
+            ),
+            (
+                "https://s1.example/sync.php?a=1 2",
+                "invalid server write_url locator",
+            ),
         ] {
             let mut bad = m1.clone();
             bad.servers[0].write_url = bad_url.into();
@@ -636,12 +660,21 @@ mod tests {
         };
 
         assert!(base.merge_same_revision_locators(&cand_s1_newer).unwrap());
-        assert_eq!(base.servers[0].write_url, "https://moved-1.example/sync.php");
+        assert_eq!(
+            base.servers[0].write_url,
+            "https://moved-1.example/sync.php"
+        );
 
         // Merging cand_s2_newer must update S2 without clobbering S1 back to its older URL!
         assert!(base.merge_same_revision_locators(&cand_s2_newer).unwrap());
-        assert_eq!(base.servers[0].write_url, "https://moved-1.example/sync.php");
-        assert_eq!(base.servers[1].write_url, "https://moved-2.example/sync.php");
+        assert_eq!(
+            base.servers[0].write_url,
+            "https://moved-1.example/sync.php"
+        );
+        assert_eq!(
+            base.servers[1].write_url,
+            "https://moved-2.example/sync.php"
+        );
 
         // Re-merging older/identical locators returns Ok(false)
         assert!(!base.merge_same_revision_locators(&cand_s1_newer).unwrap());
@@ -656,7 +689,7 @@ mod tests {
 
         // Identity or history (issued_at_ms / migration_chain) mismatch fails Err
         let mut wrong_identity = base.clone();
-        wrong_identity.servers[0].nominated_by = NominatedBy::Guarantor(0);
+        wrong_identity.servers[0].nominated_by = NominatedBy::Cosigner(0);
         assert_eq!(
             base.merge_same_revision_locators(&wrong_identity),
             Err("candidate manifest does not match local manifest revision history")
@@ -678,6 +711,7 @@ mod tests {
             retain_until_quarter: encode_quarter(2031, 2).unwrap(),
             issued_at: 1_794_916_800,
             lock_pub,
+            bound_root_slot: None,
             sig: [0; 64],
         };
         ticket.sig = lock_sk.sign(&ticket.digest()).to_bytes();
@@ -687,8 +721,42 @@ mod tests {
         forged.retain_until_quarter += 1;
         assert!(!forged.verify());
 
+        let mut bound_forged = ticket.clone();
+        bound_forged.bound_root_slot = Some([0x11; 32]);
+        assert!(!bound_forged.verify());
+
         let json = serde_json::to_string(&ticket).unwrap();
         let decoded: GenesisTicket = serde_json::from_str(&json).unwrap();
         assert!(decoded.verify());
+
+        // Bound ticket roundtrip and tampering checks
+        let mut bound_ticket = GenesisTicket {
+            anchor_id: [0x42; 32],
+            retain_until_quarter: encode_quarter(2031, 2).unwrap(),
+            issued_at: 1_794_916_800,
+            lock_pub,
+            bound_root_slot: Some([0x99; 32]),
+            sig: [0; 64],
+        };
+        bound_ticket.sig = lock_sk.sign(&bound_ticket.digest()).to_bytes();
+        assert!(bound_ticket.verify());
+
+        let mut stripped = bound_ticket.clone();
+        stripped.bound_root_slot = None;
+        assert!(!stripped.verify());
+
+        let mut swapped = bound_ticket.clone();
+        swapped.bound_root_slot = Some([0x98; 32]);
+        assert!(!swapped.verify());
+
+        let mut zero_bound = bound_ticket.clone();
+        zero_bound.bound_root_slot = Some([0u8; 32]);
+        zero_bound.sig = lock_sk.sign(&zero_bound.digest()).to_bytes();
+        assert!(!zero_bound.verify());
+
+        let bound_json = serde_json::to_string(&bound_ticket).unwrap();
+        let bound_decoded: GenesisTicket = serde_json::from_str(&bound_json).unwrap();
+        assert_eq!(bound_decoded.bound_root_slot, Some([0x99; 32]));
+        assert!(bound_decoded.verify());
     }
 }

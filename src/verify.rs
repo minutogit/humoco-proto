@@ -8,7 +8,7 @@ use crate::types::{
     CheckoutVerdict, EquivocationProof, LockCommittee, LockPubKey, LockReceipt, LockReceiptKind,
     QuorumCertificate,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 struct CheckoutPolicy<'a> {
@@ -204,6 +204,9 @@ impl EquivocationProof {
         if self.receipt_a.slot != self.receipt_b.slot {
             return Err("equivocation receipts must reference the same slot");
         }
+        if self.receipt_a.manifest_revision != self.receipt_b.manifest_revision {
+            return Err("equivocation receipts must share the same manifest_revision");
+        }
         if self.receipt_a.child_lock == self.receipt_b.child_lock
             && self.receipt_a.entry_hash == self.receipt_b.entry_hash
         {
@@ -227,6 +230,7 @@ pub fn evaluate_checkout(
     committee: &LockCommittee,
     expected_slot: &[u8; 32],
     expected_child_lock: &[u8; 32],
+    expected_entry_hash: &[u8; 32],
     receipts: &[LockReceipt],
     trusted_servers: &[LockPubKey],
 ) -> CheckoutVerdict {
@@ -234,6 +238,7 @@ pub fn evaluate_checkout(
         committee,
         expected_slot,
         expected_child_lock,
+        expected_entry_hash,
         receipts,
         trusted_servers,
         None,
@@ -249,6 +254,7 @@ pub fn evaluate_checkout_with_policy(
     anchor_id: &[u8; 32],
     expected_slot: &[u8; 32],
     expected_child_lock: &[u8; 32],
+    expected_entry_hash: &[u8; 32],
     init_deletable_at_ms: u64,
     manifest_retain_until_quarter: u16,
     manifest_revision: u64,
@@ -259,6 +265,7 @@ pub fn evaluate_checkout_with_policy(
         committee,
         expected_slot,
         expected_child_lock,
+        expected_entry_hash,
         receipts,
         trusted_servers,
         Some(CheckoutPolicy {
@@ -274,6 +281,7 @@ fn evaluate_checkout_inner(
     committee: &LockCommittee,
     expected_slot: &[u8; 32],
     expected_child_lock: &[u8; 32],
+    expected_entry_hash: &[u8; 32],
     receipts: &[LockReceipt],
     trusted_servers: &[LockPubKey],
     policy: Option<CheckoutPolicy<'_>>,
@@ -290,14 +298,13 @@ fn evaluate_checkout_inner(
         }
     }
 
-    let mut seen_first_write: HashMap<LockPubKey, [u8; 32]> =
-        HashMap::with_capacity(committee.members.len());
+    let mut seen_first_write: HashSet<LockPubKey> = HashSet::with_capacity(committee.members.len());
 
     for receipt in receipts {
         if !committee.contains(&receipt.lock_pub)
             || receipt.slot != *expected_slot
             || receipt.recipient_nonce == [0u8; 32]
-            || receipt.write_seq == 0
+            || (receipt.kind == LockReceiptKind::FirstWrite && receipt.write_seq == 0)
             || receipt.manifest_revision == 0
             || decode_quarter(receipt.retain_until_quarter).is_err()
         {
@@ -328,20 +335,17 @@ fn evaluate_checkout_inner(
             }
         }
 
-        if receipt.child_lock != *expected_child_lock {
+        if receipt.child_lock != *expected_child_lock || receipt.entry_hash != *expected_entry_hash
+        {
             return CheckoutVerdict::Red;
         }
 
-        if let Some(prev_hash) = seen_first_write.insert(receipt.lock_pub, receipt.entry_hash) {
-            if prev_hash != receipt.entry_hash {
-                return CheckoutVerdict::Red;
-            }
-        }
+        seen_first_write.insert(receipt.lock_pub);
     }
 
     let ok_count = seen_first_write.len();
     let trusted_count = seen_first_write
-        .keys()
+        .iter()
         .filter(|pk| trusted_servers.contains(*pk))
         .count();
 
@@ -484,8 +488,14 @@ mod tests {
                             .map(|i| base_receipts[i].clone())
                             .collect();
 
-                        let verdict =
-                            evaluate_checkout(&committee, &slot, &child_a, &receipts, &trusted);
+                        let verdict = evaluate_checkout(
+                            &committee,
+                            &slot,
+                            &child_a,
+                            &entry_hash_a,
+                            &receipts,
+                            &trusted,
+                        );
 
                         // Trusted honest locks held in R cannot participate in a competing spend C.
                         let honest_locked_count =
@@ -573,6 +583,7 @@ mod tests {
                 &committee,
                 &slot,
                 &child_a,
+                &[0x01; 32],
                 &[r0.clone(), r1.clone()],
                 &pubs
             ),
@@ -595,6 +606,7 @@ mod tests {
                 &committee,
                 &slot,
                 &child_a,
+                &[0x01; 32],
                 &[r0.clone(), r1.clone(), conflict.clone()],
                 &pubs
             ),
@@ -609,6 +621,7 @@ mod tests {
                 &committee,
                 &slot,
                 &child_a,
+                &[0x01; 32],
                 &[r0.clone(), r1.clone(), forged_conflict],
                 &pubs
             ),
@@ -623,6 +636,7 @@ mod tests {
                 &anchor_id,
                 &slot,
                 &child_a,
+                &[0x01; 32],
                 uncaught_deletable_at_ms,
                 q_2031_q2,
                 1,
@@ -650,6 +664,7 @@ mod tests {
                 &anchor_id,
                 &slot,
                 &child_a,
+                &[0x01; 32],
                 covered_ms,
                 q_2031_q2,
                 1,
@@ -666,6 +681,7 @@ mod tests {
                 &anchor_id,
                 &slot,
                 &child_a,
+                &[0x01; 32],
                 covered_ms,
                 q_2031_q2,
                 1,
@@ -795,7 +811,154 @@ mod tests {
             Err("receipt manifest_revision must be positive")
         );
 
-        // Equivocation proof convicts sk0 EVEN across distinct manifest revisions
+        // Same-revision equivocation proof convicts sk0
+        let r0_b_rev1 = make_signed_receipt_rev(
+            &sk0,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_b,
+            [0x88; 32],
+            2,
+            q,
+            1,
+        );
+        let eq = EquivocationProof {
+            receipt_a: r0.clone(),
+            receipt_b: r0_b_rev1,
+        };
+        assert_eq!(eq.verify().unwrap(), pk0);
+
+        // Non-conflicting pair rejected as equivocation
+        let non_eq = EquivocationProof {
+            receipt_a: r1.clone(),
+            receipt_b: r1,
+        };
+        assert_eq!(non_eq.verify(), Err("receipts do not conflict"));
+    }
+
+    #[test]
+    fn test_equivocation_proof_requires_two_valid_conflicting_first_writes() {
+        let sk0 = SigningKey::from_bytes(&[25; 32]);
+        let pk0 = sk0.verifying_key().to_bytes();
+        let anchor_id = [0x35; 32];
+        let slot = [0x36; 32];
+        let child_a = [0x37; 32];
+        let child_b = [0x38; 32];
+        let q = encode_quarter(2031, 2).unwrap();
+
+        let r0 = make_signed_receipt_rev(
+            &sk0,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            [0x77; 32],
+            1,
+            q,
+            1,
+        );
+        let r0_same_child_diff_eh = make_signed_receipt_rev(
+            &sk0,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            [0x89; 32],
+            2,
+            q,
+            1,
+        );
+        assert_eq!(
+            EquivocationProof {
+                receipt_a: r0.clone(),
+                receipt_b: r0_same_child_diff_eh,
+            }
+            .verify(),
+            Ok(pk0)
+        );
+
+        let r0_cs = make_signed_receipt_rev(
+            &sk0,
+            LockReceiptKind::ConflictSeen,
+            &anchor_id,
+            slot,
+            child_b,
+            [0x88; 32],
+            2,
+            q,
+            1,
+        );
+        assert_eq!(
+            EquivocationProof {
+                receipt_a: r0.clone(),
+                receipt_b: r0_cs,
+            }
+            .verify(),
+            Err("equivocation requires two FirstWrite receipts")
+        );
+
+        let mut forged_b = make_signed_receipt_rev(
+            &sk0,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_b,
+            [0x88; 32],
+            2,
+            q,
+            1,
+        );
+        forged_b.sig[0] ^= 0xFF;
+        assert_eq!(
+            EquivocationProof {
+                receipt_a: r0,
+                receipt_b: forged_b,
+            }
+            .verify(),
+            Err("invalid equivocation receipt signature")
+        );
+    }
+
+    #[test]
+    fn test_equivocation_proof_rejects_cross_revision_first_writes() {
+        let sk0 = SigningKey::from_bytes(&[30; 32]);
+        let pk0 = sk0.verifying_key().to_bytes();
+        let anchor_id = [0x41; 32];
+        let slot = [0x42; 32];
+        let child_a = [0x43; 32];
+        let child_b = [0x44; 32];
+        let q = encode_quarter(2031, 2).unwrap();
+
+        let r0_rev1 = make_signed_receipt_rev(
+            &sk0,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            [0x77; 32],
+            1,
+            q,
+            1,
+        );
+        let r0_b_rev1 = make_signed_receipt_rev(
+            &sk0,
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_b,
+            [0x88; 32],
+            2,
+            q,
+            1,
+        );
+        let same_rev_eq = EquivocationProof {
+            receipt_a: r0_rev1.clone(),
+            receipt_b: r0_b_rev1,
+        };
+        assert_eq!(same_rev_eq.verify(), Ok(pk0));
+
+        // Honest minority server converging from rev 1 losing branch to rev 2 QC winner must NOT be convicted
         let r0_b_rev2 = make_signed_receipt_rev(
             &sk0,
             LockReceiptKind::FirstWrite,
@@ -807,17 +970,228 @@ mod tests {
             q,
             2,
         );
-        let eq = EquivocationProof {
-            receipt_a: r0,
+        let cross_rev_eq = EquivocationProof {
+            receipt_a: r0_rev1,
             receipt_b: r0_b_rev2,
         };
-        assert_eq!(eq.verify().unwrap(), pk0);
+        assert_eq!(
+            cross_rev_eq.verify(),
+            Err("equivocation receipts must share the same manifest_revision")
+        );
+    }
 
-        // Non-conflicting pair rejected as equivocation
-        let non_eq = EquivocationProof {
-            receipt_a: r1.clone(),
-            receipt_b: r1,
+    #[test]
+    fn test_conflict_seen_with_zero_write_seq_triggers_red_while_first_write_zero_ignored() {
+        let keys: Vec<SigningKey> = (40u8..43u8)
+            .map(|i| SigningKey::from_bytes(&[i; 32]))
+            .collect();
+        let pubs: Vec<LockPubKey> = keys
+            .iter()
+            .map(|sk| sk.verifying_key().to_bytes())
+            .collect();
+        let committee = LockCommittee {
+            members: pubs.clone(),
+            threshold: 2,
         };
-        assert_eq!(non_eq.verify(), Err("receipts do not conflict"));
+        let anchor_id = [0x51; 32];
+        let slot = [0x52; 32];
+        let child_a = [0x53; 32];
+        let child_b = [0x54; 32];
+        let eh_a = [0x55; 32];
+        let eh_b = [0x56; 32];
+        let q = encode_quarter(2031, 2).unwrap();
+        let covered_ms = 1_893_456_000_000;
+
+        let fw0 = make_signed_receipt(
+            &keys[0],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            q,
+        );
+        let fw1 = make_signed_receipt(
+            &keys[1],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            q,
+        );
+        let fw2_zero = make_signed_receipt(
+            &keys[2],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_a,
+            0,
+            q,
+        );
+        let cs2_zero = make_signed_receipt(
+            &keys[2],
+            LockReceiptKind::ConflictSeen,
+            &anchor_id,
+            slot,
+            child_b,
+            eh_b,
+            0,
+            q,
+        );
+
+        assert_eq!(
+            evaluate_checkout(
+                &committee,
+                &slot,
+                &child_a,
+                &eh_a,
+                &[fw0.clone(), fw1.clone()],
+                &pubs
+            ),
+            CheckoutVerdict::Green
+        );
+        assert_eq!(
+            evaluate_checkout(
+                &committee,
+                &slot,
+                &child_a,
+                &eh_a,
+                &[fw0.clone(), fw2_zero],
+                &pubs
+            ),
+            CheckoutVerdict::Yellow
+        );
+        assert_eq!(
+            evaluate_checkout(
+                &committee,
+                &slot,
+                &child_a,
+                &eh_a,
+                &[fw0.clone(), fw1.clone(), cs2_zero.clone()],
+                &pubs
+            ),
+            CheckoutVerdict::Red
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_a,
+                covered_ms,
+                q,
+                1,
+                &[fw0, fw1, cs2_zero],
+                &pubs
+            ),
+            CheckoutVerdict::Red
+        );
+    }
+
+    #[test]
+    fn test_evaluate_checkout_requires_exact_expected_entry_hash_uniform_red() {
+        let keys: Vec<SigningKey> = (50u8..53u8)
+            .map(|i| SigningKey::from_bytes(&[i; 32]))
+            .collect();
+        let pubs: Vec<LockPubKey> = keys
+            .iter()
+            .map(|sk| sk.verifying_key().to_bytes())
+            .collect();
+        let committee = LockCommittee {
+            members: pubs.clone(),
+            threshold: 2,
+        };
+        let trusted_subset = vec![pubs[0], pubs[1]]; // pubs[2] intentionally untrusted
+        let anchor_id = [0x61; 32];
+        let slot = [0x62; 32];
+        let child_a = [0x63; 32];
+        let eh_ok = [0x64; 32];
+        let eh_bad = [0x65; 32];
+        let q = encode_quarter(2031, 2).unwrap();
+        let covered_ms = 1_893_456_000_000;
+
+        let fw0_ok = make_signed_receipt(
+            &keys[0],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_ok,
+            1,
+            q,
+        );
+        let fw1_ok = make_signed_receipt(
+            &keys[1],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_ok,
+            1,
+            q,
+        );
+        let fw1_bad = make_signed_receipt(
+            &keys[1],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_bad,
+            1,
+            q,
+        );
+        let fw2_untrusted_bad = make_signed_receipt(
+            &keys[2],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_bad,
+            1,
+            q,
+        );
+
+        assert_eq!(
+            evaluate_checkout(
+                &committee,
+                &slot,
+                &child_a,
+                &eh_ok,
+                &[fw0_ok.clone(), fw1_ok.clone()],
+                &trusted_subset
+            ),
+            CheckoutVerdict::Green
+        );
+        assert_eq!(
+            evaluate_checkout(
+                &committee,
+                &slot,
+                &child_a,
+                &eh_ok,
+                &[fw0_ok.clone(), fw1_bad],
+                &trusted_subset
+            ),
+            CheckoutVerdict::Red
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_ok,
+                covered_ms,
+                q,
+                1,
+                &[fw0_ok, fw1_ok, fw2_untrusted_bad],
+                &trusted_subset
+            ),
+            CheckoutVerdict::Red
+        );
     }
 }

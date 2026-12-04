@@ -2741,12 +2741,14 @@ mod tests {
 
         // PoS checkout on active rev=2 must ignore s1's rev=1 receipt -> Yellow, NEVER Green
         let trusted_all = vec![s1.lock_pub, s2.lock_pub, s3.lock_pub];
+        let e_lose_eh = e_lose.entry_hash().unwrap();
         assert_eq!(
             crate::verify::evaluate_checkout_with_policy(
                 &rev2.committee().unwrap(),
                 &anchor_id,
                 &e_lose.slot,
                 &e_lose.child_lock,
+                &e_lose_eh,
                 1_893_456_000_000,
                 q,
                 rev2.revision,

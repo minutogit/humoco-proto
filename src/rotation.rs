@@ -890,6 +890,9 @@ pub fn resolve_import_union(
         verified_slots.insert(slot, valid_list);
     }
 
+    // DESIGN INTENT (not a vulnerability): Cold-empty cosigner rotations (zero root entries across Q_old
+    // snapshots) legitimately yield bound_root_slot = None; humoco-sync keeps ticket_admitted = false so
+    // first-write admission still enforces bound_root_slot, while any QC-confirmed root survives via quorum intersection.
     if !active_manifest.authority.cosigner_mig_pubs.is_empty()
         && has_root_entry
         && resolved_bound_root.is_none()

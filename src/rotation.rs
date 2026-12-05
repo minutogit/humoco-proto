@@ -347,18 +347,15 @@ pub fn verify_nomination_binding(
         return Err("cannot expand creator-nominated seats without all cosigners co-signing");
     }
 
-    if !all_cosigners_signed
-        && !prev_manifest.authority.cosigner_mig_pubs.is_empty()
-        && proposal.new_threshold < prev_manifest.threshold
-    {
-        return Err("cannot reduce committee threshold without all cosigners co-signing");
+    if prev_manifest.threshold >= 2 && proposal.new_threshold < 2 {
+        return Err("cannot shrink multi-server committee below threshold 2");
     }
 
-    if prev_manifest.authority.cosigner_mig_pubs.is_empty()
-        && prev_manifest.threshold >= 2
-        && proposal.new_threshold < 2
+    if !prev_manifest.authority.cosigner_mig_pubs.is_empty()
+        && proposal.new_threshold < prev_manifest.threshold
+        && (!creator_signed || !all_cosigners_signed)
     {
-        return Err("cannot shrink multi-server committee below threshold 2");
+        return Err("cannot reduce committee threshold without creator and all cosigners signing");
     }
 
     Ok(NominationCheckOutcome {
@@ -906,6 +903,22 @@ pub fn resolve_import_union(
     }
 
     // Resolve conflicts per slot using QuorumCertificates strictly bound to the active committee revision.
+    let entry_has_valid_qc = |slot: [u8; 32], entry: &LockEntry, eh: [u8; 32]| {
+        quorum_certificates.iter().any(|qc| {
+            qc.slot == slot
+                && qc.child_lock == entry.child_lock
+                && qc.receipts.iter().all(|r| r.entry_hash == eh)
+                && qc
+                    .verify_with_anchor_and_revision(
+                        &active_committee,
+                        anchor_id,
+                        active_manifest.retain_until_quarter,
+                        active_manifest.revision,
+                    )
+                    .is_ok()
+        })
+    };
+
     let mut post_qc_entries: Vec<(u32, [u8; 32], [u8; 32], LockEntry)> = Vec::new();
     for (slot, mut entries_with_hash) in verified_slots {
         entries_with_hash.sort_by_key(|(_, eh)| *eh);
@@ -918,21 +931,9 @@ pub fn resolve_import_union(
             continue;
         }
 
-        let qc_winner = entries_with_hash.iter().find(|(entry, eh)| {
-            quorum_certificates.iter().any(|qc| {
-                qc.slot == slot
-                    && qc.child_lock == entry.child_lock
-                    && qc.receipts.iter().all(|r| r.entry_hash == *eh)
-                    && qc
-                        .verify_with_anchor_and_revision(
-                            &active_committee,
-                            anchor_id,
-                            active_manifest.retain_until_quarter,
-                            active_manifest.revision,
-                        )
-                        .is_ok()
-            })
-        });
+        let qc_winner = entries_with_hash
+            .iter()
+            .find(|(entry, eh)| entry_has_valid_qc(slot, entry, *eh));
 
         if let Some((winner, eh)) = qc_winner.cloned() {
             post_qc_entries.push((winner.depth, slot, eh, winner));
@@ -943,8 +944,25 @@ pub fn resolve_import_union(
         }
     }
 
-    // Prune orphaned descendants whose losing causal parent was eliminated by QC healing (#7c).
+    // Stage 2b (#7a): When competing child slots claim the same (parent_entry_hash, output_branch),
+    // a QC-backed winner prunes rival slots (and Stage 3 prunes their orphaned descendants).
     post_qc_entries.sort_by_key(|(d, s, eh, _)| (*d, *s, *eh));
+    let mut qc_claimed_branch_slot: BTreeMap<([u8; 32], u8), [u8; 32]> = BTreeMap::new();
+    for (_d, slot, eh, entry) in &post_qc_entries {
+        if entry.depth > 0 {
+            if let Some(parents) = matched_parents.get(eh) {
+                if entry_has_valid_qc(*slot, entry, *eh) {
+                    for &p_eh in parents {
+                        qc_claimed_branch_slot
+                            .entry((p_eh, entry.output_branch))
+                            .or_insert(*slot);
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 3: Prune orphaned descendants whose losing causal parent was eliminated (#7c / #7a).
     let mut live_entry_hashes: HashSet<[u8; 32]> = HashSet::new();
     let mut parent_entry_hashes: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
     let mut live_by_slot: BTreeMap<[u8; 32], Vec<(LockEntry, [u8; 32])>> = BTreeMap::new();
@@ -952,7 +970,14 @@ pub fn resolve_import_union(
         if entry.depth > 0 {
             let Some(live_parent_eh) = matched_parents
                 .get(&eh)
-                .and_then(|ps| ps.iter().find(|p| live_entry_hashes.contains(*p)))
+                .and_then(|ps| {
+                    ps.iter().find(|p| {
+                        live_entry_hashes.contains(*p)
+                            && qc_claimed_branch_slot
+                                .get(&(**p, entry.output_branch))
+                                .is_none_or(|&win_slot| win_slot == slot)
+                    })
+                })
                 .copied()
             else {
                 continue;
@@ -967,8 +992,16 @@ pub fn resolve_import_union(
     let mut output_claims: BTreeMap<([u8; 32], u8), [u8; 32]> = BTreeMap::new();
     for (slot, mut entries_with_hash) in live_by_slot {
         entries_with_hash.sort_by_key(|(_, eh)| *eh);
-        for (e, _) in &entries_with_hash {
-            record_output_claim(&mut output_claims, &parent_entry_hashes, e)?;
+        for (e, eh) in &entries_with_hash {
+            if e.depth > 0 {
+                let parent_eh = *parent_entry_hashes
+                    .get(eh)
+                    .ok_or("imported entry missing verified parent entry hash")?;
+                // `live_by_slot` visits slots in ascending order, so `.or_insert` stores min(slot).
+                output_claims
+                    .entry((parent_eh, e.output_branch))
+                    .or_insert(e.slot);
+            }
         }
         if entries_with_hash.len() == 1 {
             let (e, _) = entries_with_hash
@@ -990,30 +1023,6 @@ pub fn resolve_import_union(
         bound_root_slot: resolved_bound_root,
         imported_state_hash,
     })
-}
-
-fn record_output_claim(
-    claims: &mut BTreeMap<([u8; 32], u8), [u8; 32]>,
-    parent_entry_hashes: &BTreeMap<[u8; 32], [u8; 32]>,
-    entry: &LockEntry,
-) -> Result<(), &'static str> {
-    if entry.depth == 0 {
-        return Ok(());
-    }
-    let eh = entry.entry_hash()?;
-    let parent_eh = *parent_entry_hashes
-        .get(&eh)
-        .ok_or("imported entry missing verified parent entry hash")?;
-    match claims.get(&(parent_eh, entry.output_branch)) {
-        Some(existing) if *existing != entry.slot => {
-            Err("ambiguous child slot claim for (parent_entry_hash, output_branch)")
-        }
-        Some(_) => Ok(()),
-        None => {
-            claims.insert((parent_eh, entry.output_branch), entry.slot);
-            Ok(())
-        }
-    }
 }
 
 /// Computes the deterministic SHA-256 commitment over a [`ResolvedSlot`] map (`HUMOCO_IMPORT_STATE_V1`).
@@ -2622,23 +2631,56 @@ mod tests {
             Some(&child_b.slot)
         );
 
-        // Same parent_entry_hash claiming two different child slots on ob=0 MUST still fail
+        // #7a Opt 1: Competing non-QC child slots sharing (parent_entry_hash, ob=0) must be kept
+        // losslessly in `slots` and store `min(slot)` in `output_claims` instead of bricking rotation.
         let child_b_conflict = make_child(0xB3, &sk_child_b);
-        let err = resolve_import_union(
+        let root_b_eh = root_b.entry_hash().unwrap();
+        let conflict_slots = [child_b.slot, child_b_conflict.slot];
+        let min_slot = *conflict_slots.iter().min().unwrap();
+        let union_non_qc = resolve_import_union(
             &anchor_id,
             &rev1,
             &prop,
             &[
-                make_snap(&sk1, vec![root_b.clone(), child_b]),
-                make_snap(&sk2, vec![root_b, child_b_conflict]),
+                make_snap(&sk1, vec![root_b.clone(), child_b.clone()]),
+                make_snap(&sk2, vec![root_b.clone(), child_b_conflict.clone()]),
             ],
             &[],
             0,
         )
-        .unwrap_err();
+        .expect("#7a: competing non-QC child slots must succeed losslessly");
+        assert_eq!(union_non_qc.slots.len(), 3);
         assert_eq!(
-            err,
-            "ambiguous child slot claim for (parent_entry_hash, output_branch)"
+            union_non_qc.slots.get(&child_b.slot),
+            Some(&ResolvedSlot::Single(Box::new(child_b.clone())))
+        );
+        assert_eq!(
+            union_non_qc.slots.get(&child_b_conflict.slot),
+            Some(&ResolvedSlot::Single(Box::new(child_b_conflict.clone())))
+        );
+        assert_eq!(
+            union_non_qc.output_claims.get(&(root_b_eh, 0)),
+            Some(&min_slot)
+        );
+        let union_non_qc_rev = resolve_import_union(
+            &anchor_id,
+            &rev1,
+            &prop,
+            &[
+                make_snap(&sk2, vec![root_b.clone(), child_b_conflict]),
+                make_snap(&sk1, vec![root_b, child_b]),
+            ],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            union_non_qc_rev.output_claims.get(&(root_b_eh, 0)),
+            Some(&min_slot)
+        );
+        assert_eq!(
+            union_non_qc.imported_state_hash,
+            union_non_qc_rev.imported_state_hash
         );
     }
 
@@ -3448,5 +3490,353 @@ mod tests {
             err,
             "manifest header fields do not match end of verified migration_chain"
         );
+    }
+
+    fn setup_rev1_prop_for_child_slot_qc_test() -> (
+        AnchorManifest,
+        [u8; 32],
+        MigrationProposal,
+        [u8; 32],
+        u16,
+        SigningKey,
+        SigningKey,
+        SigningKey,
+    ) {
+        let creator_mig_sk = SigningKey::from_bytes(&[231; 32]);
+        let (s1, sk1, _) = make_server(21, NominatedBy::Creator);
+        let (s2, sk2, _) = make_server(22, NominatedBy::Creator);
+        let (s3, _, _) = make_server(23, NominatedBy::Creator);
+        let q = encode_quarter(2035, 4).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone()],
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let mut prop = MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2, s3],
+            new_successors: vec![],
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        let prop_hash = prop.core_digest().unwrap();
+        (
+            rev1,
+            anchor_id,
+            prop,
+            prop_hash,
+            q,
+            creator_mig_sk,
+            sk1,
+            sk2,
+        )
+    }
+
+    #[test]
+    fn test_resolve_import_union_qc_prunes_competing_child_slot_same_output_branch() {
+        let (rev1, anchor_id, prop, prop_hash, q, creator_mig_sk, sk1, sk2) =
+            setup_rev1_prop_for_child_slot_qc_test();
+
+        let owner_sk = SigningKey::from_bytes(&[232; 32]);
+        let recv_a_sk = SigningKey::from_bytes(&[233; 32]);
+        let recv_b_sk = SigningKey::from_bytes(&[234; 32]);
+        let recv_gc_sk = SigningKey::from_bytes(&[235; 32]);
+        let root_slot = [0x11; 32];
+        let slot_x = [0x31; 32];
+        let slot_y = [0x21; 32]; // Intentionally smaller than slot_x to verify QC overrides min()
+        let slot_y_child = [0x41; 32];
+        let slot_change = [0x51; 32];
+        let change_sk = SigningKey::from_bytes(&[239; 32]);
+
+        let root = make_test_entry(
+            anchor_id,
+            root_slot,
+            [0u8; 32],
+            0,
+            0,
+            0x01,
+            &creator_mig_sk,
+            &owner_sk,
+            Some(&owner_sk),
+            Some(&creator_mig_sk),
+        );
+        let child_x = make_test_entry(
+            anchor_id, slot_x, root_slot, 0, 1, 0x02, &owner_sk, &recv_a_sk, None, None,
+        );
+        let change_ob1 = make_test_entry(
+            anchor_id,
+            slot_change,
+            root_slot,
+            1,
+            1,
+            0x05,
+            &owner_sk,
+            &change_sk,
+            None,
+            None,
+        );
+        let child_y = make_test_entry(
+            anchor_id, slot_y, root_slot, 0, 1, 0x03, &owner_sk, &recv_b_sk, None, None,
+        );
+        let grandchild_y = make_test_entry(
+            anchor_id,
+            slot_y_child,
+            slot_y,
+            0,
+            2,
+            0x04,
+            &recv_b_sk,
+            &recv_gc_sk,
+            None,
+            None,
+        );
+
+        let child_x_eh = child_x.entry_hash().unwrap();
+        let make_rcpt = |sk: &SigningKey| {
+            let lp = sk.verifying_key().to_bytes();
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub: lp,
+                bucket: derive_bucket(&anchor_id, &lp),
+                slot: slot_x,
+                child_lock: child_x.child_lock,
+                entry_hash: child_x_eh,
+                retain_until_quarter: q,
+                manifest_revision: 1,
+                write_seq: 1,
+                bucket_head: [0x55; 32],
+                recipient_nonce: [0x66; 32],
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            r
+        };
+        let qc_x = QuorumCertificate {
+            slot: slot_x,
+            child_lock: child_x.child_lock,
+            receipts: vec![make_rcpt(&sk1), make_rcpt(&sk2)],
+        };
+
+        let union = resolve_import_union(
+            &anchor_id,
+            &rev1,
+            &prop,
+            &[
+                make_test_snap_export(
+                    anchor_id,
+                    1,
+                    q,
+                    prop_hash,
+                    &sk1,
+                    vec![root.clone(), child_x.clone(), change_ob1.clone()],
+                ),
+                make_test_snap_export(
+                    anchor_id,
+                    1,
+                    q,
+                    prop_hash,
+                    &sk2,
+                    vec![root.clone(), child_y, grandchild_y],
+                ),
+            ],
+            &[qc_x],
+            0,
+        )
+        .expect("QC-backed child slot must prune rival slot and its descendants");
+        assert_eq!(union.slots.len(), 3);
+        assert!(union.slots.contains_key(&root_slot));
+        assert_eq!(
+            union.slots.get(&slot_x),
+            Some(&ResolvedSlot::Single(Box::new(child_x)))
+        );
+        assert_eq!(
+            union.slots.get(&slot_change),
+            Some(&ResolvedSlot::Single(Box::new(change_ob1)))
+        );
+        assert!(!union.slots.contains_key(&slot_y));
+        assert!(!union.slots.contains_key(&slot_y_child));
+        assert_eq!(
+            union.output_claims.get(&(root.entry_hash().unwrap(), 0)),
+            Some(&slot_x)
+        );
+        assert_eq!(
+            union.output_claims.get(&(root.entry_hash().unwrap(), 1)),
+            Some(&slot_change)
+        );
+    }
+
+    #[test]
+    fn test_nomination_binding_rejects_cosigner_collapse_and_unilateral_threshold_drop() {
+        let creator_mig_sk = SigningKey::from_bytes(&[236; 32]);
+        let g0_mig_sk = SigningKey::from_bytes(&[237; 32]);
+        let (s1, _, _) = make_server(31, NominatedBy::Creator);
+        let (s2, _, _) = make_server(32, NominatedBy::Creator);
+        let (sg, _, _) = make_server(33, NominatedBy::Cosigner(0));
+        let (s4, _, _) = make_server(34, NominatedBy::Creator);
+        let (s5, _, _) = make_server(35, NominatedBy::Creator);
+        let q = encode_quarter(2035, 4).unwrap();
+
+        let rev1_2of3 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), sg.clone()],
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid_2of3 = rev1_2of3.rev1_anchor_id().unwrap();
+        let mut collapse = MigrationProposal {
+            anchor_id: aid_2of3,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 1,
+            new_servers: vec![sg.clone()],
+            new_successors: vec![],
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        collapse.proposer_sig = Some(g0_mig_sk.sign(&collapse.core_digest().unwrap()).to_bytes());
+        assert_eq!(
+            collapse.verify_against_manifest(&aid_2of3, &rev1_2of3),
+            Err("cannot shrink multi-server committee below threshold 2")
+        );
+
+        let mut keep_q2 = collapse;
+        keep_q2.new_threshold = 2;
+        keep_q2.new_servers = vec![s1.clone(), sg.clone()];
+        keep_q2.proposer_sig = Some(g0_mig_sk.sign(&keep_q2.core_digest().unwrap()).to_bytes());
+        assert!(keep_q2
+            .verify_against_manifest(&aid_2of3, &rev1_2of3)
+            .is_ok());
+
+        let mut collapse_unanimous = keep_q2.clone();
+        collapse_unanimous.new_threshold = 1;
+        collapse_unanimous.new_servers = vec![sg.clone()];
+        collapse_unanimous.initiator = ProposalInitiator::Creator;
+        collapse_unanimous.proposer_sig = Some(
+            creator_mig_sk
+                .sign(&collapse_unanimous.core_digest().unwrap())
+                .to_bytes(),
+        );
+        collapse_unanimous.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 0,
+            sig: g0_mig_sk
+                .sign(&collapse_unanimous.core_digest().unwrap())
+                .to_bytes(),
+        }];
+        assert_eq!(
+            collapse_unanimous.verify_against_manifest(&aid_2of3, &rev1_2of3),
+            Err("cannot shrink multi-server committee below threshold 2")
+        );
+
+        let mut raise_q3 = keep_q2.clone();
+        raise_q3.new_threshold = 3;
+        raise_q3.new_servers = vec![s1.clone(), s2.clone(), sg.clone()];
+        raise_q3.proposer_sig = Some(g0_mig_sk.sign(&raise_q3.core_digest().unwrap()).to_bytes());
+        assert!(raise_q3
+            .verify_against_manifest(&aid_2of3, &rev1_2of3)
+            .is_ok());
+
+        let rev1_3of5 = AnchorManifest {
+            revision: 1,
+            threshold: 3,
+            servers: vec![s1.clone(), s2, sg.clone(), s4.clone(), s5],
+            successors: vec![],
+            authority: rev1_2of3.authority,
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid_3of5 = rev1_3of5.rev1_anchor_id().unwrap();
+        let mut collapse_3of5 = MigrationProposal {
+            anchor_id: aid_3of5,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 1,
+            new_servers: vec![sg.clone()],
+            new_successors: vec![],
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        collapse_3of5.proposer_sig = Some(
+            creator_mig_sk
+                .sign(&collapse_3of5.core_digest().unwrap())
+                .to_bytes(),
+        );
+        collapse_3of5.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 0,
+            sig: g0_mig_sk
+                .sign(&collapse_3of5.core_digest().unwrap())
+                .to_bytes(),
+        }];
+        assert_eq!(
+            collapse_3of5.verify_against_manifest(&aid_3of5, &rev1_3of5),
+            Err("cannot shrink multi-server committee below threshold 2")
+        );
+
+        let mut drop_without_creator = MigrationProposal {
+            anchor_id: aid_3of5,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, sg, s4],
+            new_successors: vec![],
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        drop_without_creator.proposer_sig = Some(
+            g0_mig_sk
+                .sign(&drop_without_creator.core_digest().unwrap())
+                .to_bytes(),
+        );
+        assert_eq!(
+            drop_without_creator.verify_against_manifest(&aid_3of5, &rev1_3of5),
+            Err("cannot reduce committee threshold without creator and all cosigners signing")
+        );
+        drop_without_creator.initiator = ProposalInitiator::Creator;
+        drop_without_creator.proposer_sig = Some(
+            creator_mig_sk
+                .sign(&drop_without_creator.core_digest().unwrap())
+                .to_bytes(),
+        );
+        drop_without_creator.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 0,
+            sig: g0_mig_sk
+                .sign(&drop_without_creator.core_digest().unwrap())
+                .to_bytes(),
+        }];
+        assert!(drop_without_creator
+            .verify_against_manifest(&aid_3of5, &rev1_3of5)
+            .is_ok());
     }
 }

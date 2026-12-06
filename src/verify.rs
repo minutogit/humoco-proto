@@ -82,9 +82,32 @@ impl QuorumCertificate {
         )
     }
 
-    /// Verifies this `QuorumCertificate` against the exact committee snapshot in `manifest` for
-    /// its self-reported `manifest_revision`, preventing historical quorum-downgrade reuse.
-    pub fn verify_for_manifest(
+    /// Verifies this `QuorumCertificate` strictly against the **active** committee snapshot in
+    /// `manifest` (`manifest_revision == manifest.revision`).
+    ///
+    /// Use this for every authoritative client finality, quarantine-override, or checkout-frontier
+    /// decision so retired/historical committees cannot suppress active-revision conflicts.
+    pub fn verify_active(
+        &self,
+        manifest: &AnchorManifest,
+        anchor_id: &[u8; 32],
+    ) -> Result<(), &'static str> {
+        let committee = manifest.committee()?;
+        self.verify_with_anchor_and_revision(
+            &committee,
+            anchor_id,
+            manifest.retain_until_quarter,
+            manifest.revision,
+        )
+    }
+
+    /// Verifies this `QuorumCertificate` against the historical or active committee snapshot in
+    /// `manifest` for its self-reported `manifest_revision` (`1 <= rev <= manifest.revision`).
+    ///
+    /// **Security Scope:** Valid ONLY for storing/forwarding QCs and `origin_rev`-fenced
+    /// `LOCK_CONFLICTS` healing (`resolve_import_union` / `POST ?lock`). NEVER use for active
+    /// client finality or quarantine suppression (use [`Self::verify_active`] instead).
+    pub fn verify_for_historical_revision(
         &self,
         manifest: &AnchorManifest,
         anchor_id: &[u8; 32],
@@ -189,7 +212,13 @@ impl QuorumCertificate {
 
 impl EquivocationProof {
     /// Verifies that both receipts are validly signed `FirstWrite` claims from the exact same
-    /// server `lock_pub` on the same `slot`, but committing conflicting `child_lock` or `entry_hash`.
+    /// server `lock_pub` on the same `slot` and `manifest_revision`, but committing conflicting
+    /// `child_lock` or `entry_hash`.
+    ///
+    /// Same-revision matching is intentional: during rotation, an honest minority server may
+    /// legitimately converge from a losing branch in `rev r` to the QC-winning branch in `rev r+1`.
+    /// Active-revision QC enforcement ([`QuorumCertificate::verify_active`]) prevents retired
+    /// revisions from overriding current committees.
     ///
     /// On success, returns the offending server's `LockPubKey`.
     pub fn verify(&self) -> Result<LockPubKey, &'static str> {
@@ -1193,5 +1222,192 @@ mod tests {
             ),
             CheckoutVerdict::Red
         );
+    }
+
+    fn build_two_rev_manifest_for_qc_tests(
+    ) -> ([u8; 32], u16, AnchorManifest, SigningKey, SigningKey) {
+        let creator_mig_sk = SigningKey::from_bytes(&[91; 32]);
+        let sk1 = SigningKey::from_bytes(&[92; 32]);
+        let sk2 = SigningKey::from_bytes(&[93; 32]);
+        let sk3 = SigningKey::from_bytes(&[94; 32]);
+        let mk_entry = |seed: u8, sk: &SigningKey| -> crate::manifest::ServerEntry {
+            let lp = sk.verifying_key().to_bytes();
+            let write_url = format!("https://s{seed}.example/sync.php");
+            let read_url = format!("https://s{seed}.example/locks");
+            let ts = 1_794_916_800;
+            let msg =
+                crate::crypto::format_lock_delegate_message(&lp, &lp, &write_url, &read_url, ts);
+            crate::manifest::ServerEntry {
+                write_url,
+                read_url,
+                admin_pub: lp,
+                lock_pub: lp,
+                nominated_by: crate::manifest::NominatedBy::Creator,
+                locator_issued_at: ts,
+                locator_sig: sk.sign(msg.as_bytes()).to_bytes(),
+            }
+        };
+        let (s1, s2, s3) = (mk_entry(1, &sk1), mk_entry(2, &sk2), mk_entry(3, &sk3));
+        let q = encode_quarter(2035, 4).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            successors: vec![],
+            authority: crate::manifest::AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let mut prop = crate::rotation::MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            new_successors: vec![],
+            retain_until_quarter: q,
+            proposed_at: 1_760_050_000,
+            initiator: crate::rotation::ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        let prop_hash = prop.core_digest().unwrap();
+        prop.proposer_sig = Some(creator_mig_sk.sign(&prop_hash).to_bytes());
+        let imp_hash = crate::rotation::compute_import_union_state_hash(
+            &anchor_id,
+            2,
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let import_acks: Vec<crate::rotation::ImportAck> = [&sk1, &sk2, &sk3]
+            .iter()
+            .map(|sk| {
+                let mut ack = crate::rotation::ImportAck {
+                    anchor_id,
+                    proposal_hash: prop_hash,
+                    to_rev: 2,
+                    imported_state_hash: imp_hash,
+                    retain_until_quarter: q,
+                    lock_pub: sk.verifying_key().to_bytes(),
+                    acked_at: 1_760_310_000,
+                    sig: [0; 64],
+                };
+                ack.sig = sk.sign(&ack.digest()).to_bytes();
+                ack
+            })
+            .collect();
+        let commit_dig =
+            crate::rotation::MigrationCert::commit_digest(&anchor_id, &prop_hash, 2, &imp_hash);
+        let commit_sigs: Vec<crate::rotation::CommitteeSignature> = [&sk1, &sk2]
+            .iter()
+            .map(|sk| crate::rotation::CommitteeSignature {
+                lock_pub: sk.verifying_key().to_bytes(),
+                committed_at: 1_760_310_100,
+                sig: sk.sign(&commit_dig).to_bytes(),
+            })
+            .collect();
+        let cert = crate::rotation::MigrationCert {
+            anchor_id,
+            genesis_manifest: Some(Box::new(rev1)),
+            proposal: prop,
+            imported_state_hash: imp_hash,
+            import_acks,
+            commit_sigs,
+        };
+        let rev2 = AnchorManifest {
+            revision: 2,
+            threshold: 2,
+            servers: vec![s1, s2, s3],
+            successors: vec![],
+            authority: crate::manifest::AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![],
+            },
+            migration_chain: vec![cert],
+            issued_at_ms: 1_760_050_000_000,
+            retain_until_quarter: q,
+        };
+        rev2.verify_anchor_id(&anchor_id).unwrap();
+        (anchor_id, q, rev2, sk1, sk2)
+    }
+
+    #[test]
+    fn test_quorum_certificate_verify_active_rejects_historical_while_historical_allows() {
+        let (anchor_id, q, rev2, sk1, sk2) = build_two_rev_manifest_for_qc_tests();
+
+        let slot = [0xAA; 32];
+        let child = [0xBB; 32];
+        let eh = [0xCC; 32];
+        let qc_rev1 = QuorumCertificate {
+            slot,
+            child_lock: child,
+            receipts: vec![
+                make_signed_receipt_rev(
+                    &sk1,
+                    LockReceiptKind::FirstWrite,
+                    &anchor_id,
+                    slot,
+                    child,
+                    eh,
+                    1,
+                    q,
+                    1,
+                ),
+                make_signed_receipt_rev(
+                    &sk2,
+                    LockReceiptKind::FirstWrite,
+                    &anchor_id,
+                    slot,
+                    child,
+                    eh,
+                    1,
+                    q,
+                    1,
+                ),
+            ],
+        };
+        assert_eq!(
+            qc_rev1.verify_active(&rev2, &anchor_id),
+            Err("receipt manifest_revision mismatch")
+        );
+        assert!(qc_rev1
+            .verify_for_historical_revision(&rev2, &anchor_id)
+            .is_ok());
+
+        let qc_rev2 = QuorumCertificate {
+            slot,
+            child_lock: child,
+            receipts: vec![
+                make_signed_receipt_rev(
+                    &sk1,
+                    LockReceiptKind::FirstWrite,
+                    &anchor_id,
+                    slot,
+                    child,
+                    eh,
+                    1,
+                    q,
+                    2,
+                ),
+                make_signed_receipt_rev(
+                    &sk2,
+                    LockReceiptKind::FirstWrite,
+                    &anchor_id,
+                    slot,
+                    child,
+                    eh,
+                    1,
+                    q,
+                    2,
+                ),
+            ],
+        };
+        assert!(qc_rev2.verify_active(&rev2, &anchor_id).is_ok());
     }
 }

@@ -361,13 +361,9 @@ impl AnchorManifest {
                 .all(|(a, b)| a.same_identity(b))
     }
 
-    /// Compares canonical migration step identities `(genesis rev1_anchor_id, proposal core_digest,
-    /// imported_state_hash)` while ignoring non-deterministic Phase-3 `commit_sigs` subsets/timestamps.
-    pub fn same_migration_history(&self, other: &Self) -> Result<bool, &'static str> {
-        if self.migration_chain.len() != other.migration_chain.len() {
-            return Ok(false);
-        }
-        if self.revision > 1 {
+    fn shares_chain_prefix_structural(&self, other: &Self) -> Result<bool, &'static str> {
+        let min_len = self.migration_chain.len().min(other.migration_chain.len());
+        if min_len > 0 {
             let g_self = self
                 .migration_chain
                 .first()
@@ -381,8 +377,16 @@ impl AnchorManifest {
             if g_self.rev1_anchor_id()? != g_other.rev1_anchor_id()? {
                 return Ok(false);
             }
+        } else if self.revision == 1
+            && other.revision == 1
+            && self.rev1_anchor_id()? != other.rev1_anchor_id()?
+        {
+            return Ok(false);
         }
-        for (a, b) in self.migration_chain.iter().zip(&other.migration_chain) {
+        for (a, b) in self.migration_chain[..min_len]
+            .iter()
+            .zip(&other.migration_chain[..min_len])
+        {
             if a.anchor_id != b.anchor_id
                 || a.proposal.core_digest()? != b.proposal.core_digest()?
                 || a.imported_state_hash != b.imported_state_hash
@@ -391,6 +395,24 @@ impl AnchorManifest {
             }
         }
         Ok(true)
+    }
+
+    /// Returns `true` iff both manifests share an identical migration history prefix up to
+    /// `min(self.migration_chain.len(), other.migration_chain.len())`, comparing genesis
+    /// `rev1_anchor_id`, `anchor_id`, `proposal.core_digest()`, and `imported_state_hash`.
+    pub fn shares_chain_prefix(&self, other: &Self) -> Result<bool, &'static str> {
+        self.validate()?;
+        other.validate()?;
+        self.shares_chain_prefix_structural(other)
+    }
+
+    /// Compares canonical migration step identities `(genesis rev1_anchor_id, proposal core_digest,
+    /// imported_state_hash)` while ignoring non-deterministic Phase-3 `commit_sigs` subsets/timestamps.
+    pub fn same_migration_history(&self, other: &Self) -> Result<bool, &'static str> {
+        if self.migration_chain.len() != other.migration_chain.len() {
+            return Ok(false);
+        }
+        self.shares_chain_prefix_structural(other)
     }
 
     /// Merges newer signed `(write_url, read_url, locator_issued_at, locator_sig)` locators from
@@ -471,6 +493,9 @@ impl AnchorManifest {
             (Some(ma), Some(mb)) => {
                 ma.verify_anchor_id(anchor_id)?;
                 mb.verify_anchor_id(anchor_id)?;
+                if !ma.shares_chain_prefix(mb)? {
+                    return Err("conflicting AnchorManifest migration_chain fork");
+                }
                 if ma.revision > mb.revision {
                     Ok(Some(ma.clone()))
                 } else if mb.revision > ma.revision {
@@ -1075,6 +1100,12 @@ mod tests {
                 Some(&alice_rev2),
                 Some(&divergent_rev2)
             ),
+            Err("conflicting AnchorManifest migration_chain fork")
+        );
+        assert_eq!(
+            alice_rev2
+                .clone()
+                .merge_same_revision_locators_verified(&divergent_rev2),
             Err("candidate manifest does not match local manifest revision history")
         );
 
@@ -1172,6 +1203,41 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(higher.revision, 3);
+
+        // Forked Rev 3' (extending a divergent Rev 2' with different imported_state_hash) MUST be rejected
+        // against alice_rev2 in both directions (no silent overwrite of finalized Rev 2 history).
+        let genesis = alice_rev2.migration_chain[0]
+            .genesis_manifest
+            .as_deref()
+            .unwrap();
+        let cert12_fork = sign_rev2_migration_cert(
+            genesis,
+            &creator_mig_sk,
+            &[&sk1, &sk2, &sk3],
+            [0xDD; 32],
+            1_760_200_000,
+            crate::rotation::ProposalInitiator::Creator,
+            [0, 1],
+        );
+        let (fork_rev2, _) = cert12_fork.verify_step(&anchor_id, genesis).unwrap();
+        let cert23_fork = sign_rev2_migration_cert(
+            &fork_rev2,
+            &creator_mig_sk,
+            &[&sk1, &sk2, &sk3],
+            [0xEE; 32],
+            1_760_450_000,
+            crate::rotation::ProposalInitiator::Creator,
+            [0, 1],
+        );
+        let (fork_rev3, _) = cert23_fork.verify_step(&anchor_id, &fork_rev2).unwrap();
+        assert_eq!(
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&fork_rev3)),
+            Err("conflicting AnchorManifest migration_chain fork")
+        );
+        assert_eq!(
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&fork_rev3), Some(&alice_rev2)),
+            Err("conflicting AnchorManifest migration_chain fork")
+        );
     }
 
     #[test]
@@ -1301,5 +1367,17 @@ mod tests {
         let bound_decoded: GenesisTicket = serde_json::from_str(&bound_json).unwrap();
         assert_eq!(bound_decoded.bound_root_slot, Some([0x99; 32]));
         assert!(bound_decoded.verify());
+    }
+
+    #[test]
+    fn test_shares_chain_prefix_distinguishes_distinct_rev1_manifests() {
+        let m1 = sample_manifest();
+        let mut m2 = sample_manifest();
+        m2.authority.creator_mig_pub = SigningKey::from_bytes(&[205; 32])
+            .verifying_key()
+            .to_bytes();
+
+        assert_eq!(m1.shares_chain_prefix(&m1), Ok(true));
+        assert_eq!(m1.shares_chain_prefix(&m2), Ok(false));
     }
 }

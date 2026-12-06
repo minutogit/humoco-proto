@@ -139,6 +139,15 @@ impl MigrationProposal {
         expected_anchor_id: &[u8; 32],
         prev_manifest: &AnchorManifest,
     ) -> Result<NominationCheckOutcome, &'static str> {
+        prev_manifest.verify_anchor_id(expected_anchor_id)?;
+        self.verify_against_verified_manifest(expected_anchor_id, prev_manifest)
+    }
+
+    pub(crate) fn verify_against_verified_manifest(
+        &self,
+        expected_anchor_id: &[u8; 32],
+        prev_manifest: &AnchorManifest,
+    ) -> Result<NominationCheckOutcome, &'static str> {
         prev_manifest.validate_local()?;
         if self.anchor_id != *expected_anchor_id {
             return Err("proposal anchor_id mismatch");
@@ -1086,12 +1095,15 @@ pub fn resolve_import_union(
         }
     }
 
-    // Stage 3: Prune orphaned descendants whose losing causal parent was eliminated (#7c / #7a).
+    // Stage 3: Prune orphaned descendants whose losing causal parent was eliminated (#7c / #7a),
+    // then propagate quarantine across any surviving descendants of unresolved conflicts so neither
+    // conflicting branch can be promoted to a clean singleton in the new committee.
     let mut live_entry_hashes: HashSet<[u8; 32]> = HashSet::new();
     let mut parent_entry_hashes: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
     let mut live_by_slot: BTreeMap<[u8; 32], Vec<(LockEntry, [u8; 32])>> = BTreeMap::new();
-    for (_d, slot, eh, entry) in post_qc_entries {
-        if entry.depth > 0 {
+    let mut surviving_in_topo_order: Vec<(u32, [u8; 32], [u8; 32])> = Vec::new();
+    for (d, slot, eh, entry) in post_qc_entries {
+        if d > 0 {
             let Some(live_parent_eh) = matched_parents
                 .get(&eh)
                 .and_then(|ps| {
@@ -1110,6 +1122,44 @@ pub fn resolve_import_union(
         }
         live_entry_hashes.insert(eh);
         live_by_slot.entry(slot).or_default().push((entry, eh));
+        surviving_in_topo_order.push((d, slot, eh));
+    }
+
+    let mut quarantined_entry_hashes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    for (slot, entries_with_hash) in &live_by_slot {
+        if entries_with_hash.len() >= 2 {
+            let slot_origin = slot_origin_revs
+                .get(slot)
+                .copied()
+                .unwrap_or(active_manifest.revision);
+            for (_, eh) in entries_with_hash {
+                quarantined_entry_hashes.insert(*eh, slot_origin);
+            }
+        }
+    }
+    for (d, slot, eh) in surviving_in_topo_order {
+        if d == 0 {
+            continue;
+        }
+        let Some(&parent_eh) = parent_entry_hashes.get(&eh) else {
+            continue;
+        };
+        let Some(&parent_origin_rev) = quarantined_entry_hashes.get(&parent_eh) else {
+            continue;
+        };
+        let slot_origin = slot_origin_revs
+            .get(&slot)
+            .copied()
+            .unwrap_or(active_manifest.revision);
+        let effective_origin = parent_origin_rev.min(slot_origin);
+        if let Some(slot_entries) = live_by_slot.get(&slot) {
+            for (_, sibling_eh) in slot_entries {
+                quarantined_entry_hashes
+                    .entry(*sibling_eh)
+                    .and_modify(|rev| *rev = (*rev).min(effective_origin))
+                    .or_insert(effective_origin);
+            }
+        }
     }
 
     let mut slots: BTreeMap<[u8; 32], ResolvedSlot> = BTreeMap::new();
@@ -1127,7 +1177,11 @@ pub fn resolve_import_union(
                     .or_insert(e.slot);
             }
         }
-        if entries_with_hash.len() == 1 {
+        let slot_quarantine_rev = entries_with_hash
+            .iter()
+            .filter_map(|(_, eh)| quarantined_entry_hashes.get(eh).copied())
+            .min();
+        if entries_with_hash.len() == 1 && slot_quarantine_rev.is_none() {
             let (e, _) = entries_with_hash
                 .into_iter()
                 .next()
@@ -1135,10 +1189,12 @@ pub fn resolve_import_union(
             slots.insert(slot, ResolvedSlot::Single(Box::new(e)));
         } else {
             let entries = entries_with_hash.into_iter().map(|(e, _)| e).collect();
-            let origin_rev = slot_origin_revs
+            let slot_origin = slot_origin_revs
                 .get(&slot)
                 .copied()
                 .unwrap_or(active_manifest.revision);
+            let origin_rev =
+                slot_quarantine_rev.map_or(slot_origin, |q_rev| q_rev.min(slot_origin));
             slots.insert(
                 slot,
                 ResolvedSlot::Conflict {
@@ -1326,6 +1382,15 @@ impl MigrationCert {
         expected_anchor_id: &[u8; 32],
         prev_manifest: &AnchorManifest,
     ) -> Result<(AnchorManifest, bool), &'static str> {
+        prev_manifest.verify_anchor_id(expected_anchor_id)?;
+        self.verify_step_with_verified_prev(expected_anchor_id, prev_manifest)
+    }
+
+    pub(crate) fn verify_step_with_verified_prev(
+        &self,
+        expected_anchor_id: &[u8; 32],
+        prev_manifest: &AnchorManifest,
+    ) -> Result<(AnchorManifest, bool), &'static str> {
         if self.anchor_id != *expected_anchor_id {
             return Err("migration cert anchor_id mismatch");
         }
@@ -1334,10 +1399,14 @@ impl MigrationCert {
                 .genesis_manifest
                 .as_deref()
                 .ok_or("rev 1->2 migration cert must carry genesis_manifest")?;
+            genesis.validate_local()?;
             if genesis.revision != 1 || !genesis.migration_chain.is_empty() {
                 return Err("embedded genesis_manifest must be revision 1");
             }
-            if genesis != prev_manifest {
+            if genesis.rev1_anchor_id()? != *expected_anchor_id {
+                return Err("embedded genesis_manifest anchor_id mismatch");
+            }
+            if !genesis.same_identity(prev_manifest) {
                 return Err("embedded genesis_manifest mismatch");
             }
         } else if self.genesis_manifest.is_some() {
@@ -1346,7 +1415,7 @@ impl MigrationCert {
 
         let binding = self
             .proposal
-            .verify_against_manifest(expected_anchor_id, prev_manifest)?;
+            .verify_against_verified_manifest(expected_anchor_id, prev_manifest)?;
         let proposal_hash = self.proposal.core_digest()?;
 
         // Every target server in proposal.new_servers must have acknowledged import with identical state.
@@ -1463,7 +1532,8 @@ pub fn verify_anchor_manifest_chain(
     let mut current = genesis.clone();
     let mut reduced_any = false;
     for cert in &manifest.migration_chain {
-        let (next, step_reduced) = cert.verify_step(expected_anchor_id, &current)?;
+        let (next, step_reduced) =
+            cert.verify_step_with_verified_prev(expected_anchor_id, &current)?;
         reduced_any |= step_reduced;
         historical_committees.push(next.committee()?);
         current = next;
@@ -4647,5 +4717,459 @@ mod tests {
             p.verify_against_manifest(&aid, &rev1),
             Err("cannot expand nominated seats without creator and all cosigners signing")
         );
+    }
+
+    struct ConflictDescendantFixture {
+        anchor_id: [u8; 32],
+        q: u16,
+        rev1: AnchorManifest,
+        prop12: MigrationProposal,
+        prop12_hash: [u8; 32],
+        sk1: SigningKey,
+        sk2: SigningKey,
+        sk3: SigningKey,
+        sk_2a: SigningKey,
+        sk_2b: SigningKey,
+        sk_3a: SigningKey,
+        sk_leaf: SigningKey,
+        slot_r: [u8; 32],
+        slot_1: [u8; 32],
+        slot_2a: [u8; 32],
+        slot_2b: [u8; 32],
+        slot_3a: [u8; 32],
+        e_root: LockEntry,
+        a1: LockEntry,
+        b1: LockEntry,
+        a2: LockEntry,
+        b2: LockEntry,
+        a3: LockEntry,
+    }
+
+    fn setup_conflict_descendant_fixture() -> ConflictDescendantFixture {
+        let creator_mig_sk = SigningKey::from_bytes(&[225; 32]);
+        let (s1, sk1, _) = make_server(11, NominatedBy::Creator);
+        let (s2, sk2, _) = make_server(12, NominatedBy::Creator);
+        let (s3, sk3, _) = make_server(13, NominatedBy::Creator);
+        let (s4, _, _) = make_server(14, NominatedBy::Creator);
+        let q = encode_quarter(2035, 4).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3],
+            successors: vec![s4.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: Vec::new(),
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let anchor_id = rev1.rev1_anchor_id().unwrap();
+        let prop12 = MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2, s4],
+            new_successors: Vec::new(),
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::HolderStandby,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        let prop12_hash = prop12.core_digest().unwrap();
+
+        let sk_r = SigningKey::from_bytes(&[0x41; 32]);
+        let sk_1a = SigningKey::from_bytes(&[0x42; 32]);
+        let sk_1b = SigningKey::from_bytes(&[0x43; 32]);
+        let sk_2a = SigningKey::from_bytes(&[0x44; 32]);
+        let sk_2b = SigningKey::from_bytes(&[0x45; 32]);
+        let sk_3a = SigningKey::from_bytes(&[0x46; 32]);
+        let sk_leaf = SigningKey::from_bytes(&[0x47; 32]);
+
+        let slot_r = derive_slot(&anchor_id, &[0x90; 32]);
+        let slot_1 = derive_slot(&anchor_id, &[0x91; 32]);
+        let slot_2a = derive_slot(&anchor_id, &[0x92; 32]);
+        let slot_2b = derive_slot(&anchor_id, &[0x93; 32]);
+        let slot_3a = derive_slot(&anchor_id, &[0x94; 32]);
+
+        let e_root = make_test_entry(
+            anchor_id,
+            slot_r,
+            [0; 32],
+            0,
+            0,
+            0x10,
+            &sk_r,
+            &sk_1a,
+            Some(&sk_1b),
+            Some(&creator_mig_sk),
+        );
+        let a1 = make_test_entry(
+            anchor_id, slot_1, slot_r, 0, 1, 0x21, &sk_1a, &sk_2a, None, None,
+        );
+        let b1 = make_test_entry(
+            anchor_id, slot_1, slot_r, 1, 1, 0x22, &sk_1b, &sk_2b, None, None,
+        );
+        let a2 = make_test_entry(
+            anchor_id, slot_2a, slot_1, 0, 2, 0x23, &sk_2a, &sk_3a, None, None,
+        );
+        let b2 = make_test_entry(
+            anchor_id, slot_2b, slot_1, 0, 2, 0x24, &sk_2b, &sk_leaf, None, None,
+        );
+        let a3 = make_test_entry(
+            anchor_id, slot_3a, slot_2a, 0, 3, 0x25, &sk_3a, &sk_leaf, None, None,
+        );
+
+        ConflictDescendantFixture {
+            anchor_id,
+            q,
+            rev1,
+            prop12,
+            prop12_hash,
+            sk1,
+            sk2,
+            sk3,
+            sk_2a,
+            sk_2b,
+            sk_3a,
+            sk_leaf,
+            slot_r,
+            slot_1,
+            slot_2a,
+            slot_2b,
+            slot_3a,
+            e_root,
+            a1,
+            b1,
+            a2,
+            b2,
+            a3,
+        }
+    }
+
+    #[test]
+    fn resolve_import_union_quarantines_children_of_unresolved_conflict_without_pruning() {
+        let f = setup_conflict_descendant_fixture();
+        let snap_a = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk1,
+            vec![f.e_root.clone(), f.a1.clone(), f.a2.clone(), f.a3.clone()],
+        );
+        let snap_b = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk3,
+            vec![f.e_root.clone(), f.b1.clone(), f.b2.clone()],
+        );
+
+        let unresolved = resolve_import_union(
+            &f.anchor_id,
+            &f.rev1,
+            &f.prop12,
+            &[snap_a.clone(), snap_b.clone()],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            unresolved.slots.get(&f.slot_r),
+            Some(&ResolvedSlot::Single(Box::new(f.e_root)))
+        );
+        assert!(matches!(
+            unresolved.slots.get(&f.slot_1),
+            Some(ResolvedSlot::Conflict { origin_rev: 1, entries }) if entries.len() == 2
+        ));
+        assert_eq!(
+            unresolved.slots.get(&f.slot_2a),
+            Some(&ResolvedSlot::Conflict {
+                origin_rev: 1,
+                entries: vec![f.a2.clone()],
+            }),
+            "A2 child of unresolved conflict MUST be quarantined as 1-entry Conflict, not Single"
+        );
+        assert_eq!(
+            unresolved.slots.get(&f.slot_2b),
+            Some(&ResolvedSlot::Conflict {
+                origin_rev: 1,
+                entries: vec![f.b2],
+            }),
+            "B2 child of unresolved conflict MUST be quarantined as 1-entry Conflict, not Single"
+        );
+        assert_eq!(
+            unresolved.slots.get(&f.slot_3a),
+            Some(&ResolvedSlot::Conflict {
+                origin_rev: 1,
+                entries: vec![f.a3.clone()],
+            }),
+            "A3 grandchild of unresolved conflict MUST remain quarantined too"
+        );
+
+        let qc_a1 = QuorumCertificate {
+            slot: f.a1.slot,
+            child_lock: f.a1.child_lock,
+            receipts: vec![
+                sign_test_receipt(&f.sk1, f.anchor_id, f.q, &f.a1, 1),
+                sign_test_receipt(&f.sk2, f.anchor_id, f.q, &f.a1, 1),
+            ],
+        };
+        let resolved = resolve_import_union(
+            &f.anchor_id,
+            &f.rev1,
+            &f.prop12,
+            &[snap_a, snap_b],
+            &[qc_a1],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.slots.get(&f.slot_1),
+            Some(&ResolvedSlot::Single(Box::new(f.a1)))
+        );
+        assert_eq!(
+            resolved.slots.get(&f.slot_2a),
+            Some(&ResolvedSlot::Single(Box::new(f.a2)))
+        );
+        assert_eq!(
+            resolved.slots.get(&f.slot_3a),
+            Some(&ResolvedSlot::Single(Box::new(f.a3)))
+        );
+        assert!(!resolved.slots.contains_key(&f.slot_2b));
+    }
+
+    #[test]
+    fn resolve_import_union_depth2_collapse_promotes_surviving_entry_to_single() {
+        let f = setup_conflict_descendant_fixture();
+        let slot_2x = derive_slot(&f.anchor_id, &[0x95; 32]);
+        let slot_3x = derive_slot(&f.anchor_id, &[0x96; 32]);
+        let x2 = make_test_entry(
+            f.anchor_id,
+            slot_2x,
+            f.slot_1,
+            0,
+            2,
+            0x26,
+            &f.sk_2a,
+            &f.sk_3a,
+            None,
+            None,
+        );
+        let y2 = make_test_entry(
+            f.anchor_id,
+            slot_2x,
+            f.slot_1,
+            0,
+            2,
+            0x27,
+            &f.sk_2b,
+            &f.sk_leaf,
+            None,
+            None,
+        );
+        let x3 = make_test_entry(
+            f.anchor_id,
+            slot_3x,
+            slot_2x,
+            0,
+            3,
+            0x28,
+            &f.sk_3a,
+            &f.sk_leaf,
+            None,
+            None,
+        );
+        let qc_a1 = QuorumCertificate {
+            slot: f.a1.slot,
+            child_lock: f.a1.child_lock,
+            receipts: vec![
+                sign_test_receipt(&f.sk1, f.anchor_id, f.q, &f.a1, 1),
+                sign_test_receipt(&f.sk2, f.anchor_id, f.q, &f.a1, 1),
+            ],
+        };
+        let exp1 = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk1,
+            vec![f.e_root.clone(), f.a1, x2.clone(), x3.clone()],
+        );
+        let exp2 = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk3,
+            vec![f.e_root, f.b1, y2],
+        );
+        let collapsed =
+            resolve_import_union(&f.anchor_id, &f.rev1, &f.prop12, &[exp1, exp2], &[qc_a1], 0)
+                .unwrap();
+        assert_eq!(
+            collapsed.slots.get(&slot_2x),
+            Some(&ResolvedSlot::Single(Box::new(x2)))
+        );
+        assert_eq!(
+            collapsed.slots.get(&slot_3x),
+            Some(&ResolvedSlot::Single(Box::new(x3)))
+        );
+    }
+
+    #[test]
+    fn migration_cert_verify_step_rev1_to_rev2_allows_legitimate_server_url_relocation() {
+        let creator_mig_sk = SigningKey::from_bytes(&[231; 32]);
+        let (mut s1, sk1, admin1_sk) = make_server(21, NominatedBy::Creator);
+        let (s2, sk2, _) = make_server(22, NominatedBy::Creator);
+        let (s3, sk3, _) = make_server(23, NominatedBy::Creator);
+        let q = encode_quarter(2035, 4).unwrap();
+        let rev1_stale_urls = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid = rev1_stale_urls.rev1_anchor_id().unwrap();
+
+        s1.write_url = "https://relocated-s1.example/sync.php".to_string();
+        s1.read_url = "https://relocated-s1.example/locks".to_string();
+        s1.locator_issued_at += 500;
+        let msg = crate::crypto::format_lock_delegate_message(
+            &s1.admin_pub,
+            &s1.lock_pub,
+            &s1.write_url,
+            &s1.read_url,
+            s1.locator_issued_at,
+        );
+        s1.locator_sig = admin1_sk.sign(msg.as_bytes()).to_bytes();
+
+        let rev1_relocated = AnchorManifest {
+            servers: vec![s1.clone(), s2.clone(), s3.clone()],
+            ..rev1_stale_urls.clone()
+        };
+        assert_eq!(rev1_relocated.rev1_anchor_id().unwrap(), aid);
+
+        let mut prop = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2, s3],
+            new_successors: vec![],
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        let sk_refs = [&sk1, &sk2, &sk3];
+        let mut cert = build_cert(
+            aid,
+            &rev1_stale_urls,
+            &sk_refs,
+            &sk_refs,
+            prop,
+            compute_import_union_state_hash(&aid, 2, None, &BTreeMap::new()).unwrap(),
+        );
+        assert!(cert.verify_step(&aid, &rev1_relocated).is_ok());
+
+        let mut bad_genesis = rev1_stale_urls;
+        bad_genesis.authority.creator_mig_pub = SigningKey::from_bytes(&[232; 32])
+            .verifying_key()
+            .to_bytes();
+        cert.genesis_manifest = Some(Box::new(bad_genesis));
+        assert_eq!(
+            cert.verify_step(&aid, &rev1_relocated),
+            Err("embedded genesis_manifest anchor_id mismatch")
+        );
+    }
+
+    #[test]
+    fn migration_proposal_verify_against_manifest_rejects_mismatched_prev_manifest_anchor_id() {
+        let creator_mig_sk = SigningKey::from_bytes(&[233; 32]);
+        let (s1, _, _) = make_server(31, NominatedBy::Creator);
+        let (s2, _, _) = make_server(32, NominatedBy::Creator);
+        let q = encode_quarter(2035, 4).unwrap();
+        let manifest_a = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2],
+            successors: vec![],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let mut manifest_b = manifest_a.clone();
+        manifest_b.retain_until_quarter = encode_quarter(2036, 1).unwrap();
+        let aid_a = manifest_a.rev1_anchor_id().unwrap();
+        let aid_b = manifest_b.rev1_anchor_id().unwrap();
+        assert_ne!(aid_a, aid_b);
+
+        let mut prop = MigrationProposal {
+            anchor_id: aid_a,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: manifest_b.servers.clone(),
+            new_successors: vec![],
+            retain_until_quarter: manifest_b.retain_until_quarter,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: vec![],
+        };
+        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        assert_eq!(
+            prop.verify_against_manifest(&aid_a, &manifest_b),
+            Err("revision 1 manifest rev1_anchor_id mismatches expected anchor_id")
+        );
+    }
+
+    #[test]
+    fn servers_for_revision_returns_historical_and_active_servers_and_rejects_tampered_chain() {
+        let (_aid, _q, creator_mig_sk, mut rev2, sks) =
+            build_two_rev_test_chain(2, 2, 2, &[41, 42, 43]);
+        assert_eq!(rev2.servers_for_revision(1).unwrap().len(), 2);
+        assert_eq!(rev2.servers_for_revision(2).unwrap().len(), 3);
+        assert_eq!(
+            rev2.servers_for_revision(0),
+            Err("manifest_revision out of range")
+        );
+        assert_eq!(
+            rev2.servers_for_revision(3),
+            Err("manifest_revision out of range")
+        );
+
+        // Tamper rev-1 embedded genesis -> verify_chain_report inside servers_for_revision must reject.
+        let genesis = rev2.migration_chain[0]
+            .genesis_manifest
+            .as_deref_mut()
+            .expect("rev 1->2 cert must carry genesis_manifest");
+        genesis.authority.creator_mig_pub = SigningKey::from_bytes(&[239; 32])
+            .verifying_key()
+            .to_bytes();
+        assert_eq!(
+            rev2.servers_for_revision(1),
+            Err("migration cert anchor_id mismatch")
+        );
+        let _ = (creator_mig_sk, sks);
     }
 }

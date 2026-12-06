@@ -282,6 +282,35 @@ impl AnchorManifest {
             .ok_or("manifest_revision out of range")
     }
 
+    /// Returns the cryptographically verified `ServerEntry` slice for exact 1-based `revision`
+    /// (`1..=self.revision`), rejecting out-of-range revisions or unverified migration chains.
+    pub fn servers_for_revision(&self, revision: u64) -> Result<&[ServerEntry], &'static str> {
+        if revision == 0 || revision > self.revision {
+            return Err("manifest_revision out of range");
+        }
+        self.verify_chain_report()?;
+        if revision == self.revision {
+            return Ok(&self.servers);
+        }
+        if revision == 1 {
+            let genesis = self
+                .migration_chain
+                .first()
+                .and_then(|cert| cert.genesis_manifest.as_deref())
+                .ok_or("multi-revision manifest missing genesis_manifest in migration_chain[0]")?;
+            return Ok(&genesis.servers);
+        }
+        let idx = usize::try_from(revision - 2).map_err(|_| "manifest_revision overflow")?;
+        let cert = self
+            .migration_chain
+            .get(idx)
+            .ok_or("manifest_revision out of range")?;
+        if cert.proposal.to_rev != revision {
+            return Err("migration_chain revision index mismatch");
+        }
+        Ok(&cert.proposal.new_servers)
+    }
+
     /// Returns `true` if any migration along the verified chain reduced co-signer protection.
     pub fn has_reduced_cosigner_protection(&self) -> Result<bool, &'static str> {
         self.verify_chain_report()
@@ -1379,5 +1408,19 @@ mod tests {
 
         assert_eq!(m1.shares_chain_prefix(&m1), Ok(true));
         assert_eq!(m1.shares_chain_prefix(&m2), Ok(false));
+    }
+
+    #[test]
+    fn test_servers_for_revision_returns_verified_servers_and_rejects_invalid_revs() {
+        let m1 = sample_manifest();
+        assert_eq!(m1.servers_for_revision(1).unwrap().len(), m1.servers.len());
+        assert_eq!(
+            m1.servers_for_revision(0),
+            Err("manifest_revision out of range")
+        );
+        assert_eq!(
+            m1.servers_for_revision(2),
+            Err("manifest_revision out of range")
+        );
     }
 }

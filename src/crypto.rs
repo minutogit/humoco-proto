@@ -88,9 +88,6 @@ pub const IMPORT_ACK_DOMAIN: &[u8] = b"HUMOCO_IMPORT_ACK_V1";
 /// Domain tag for old-quorum `MigrationCert` commit signatures (`SPEC.md` §6.10).
 pub const MIGRATION_CERT_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_CERT_V1";
 
-/// Domain tag for creator `KeySuccessorAttestation` signatures (`SPEC.md` / Concept §5.5).
-pub const KEY_SUCCESSOR_DOMAIN: &[u8] = b"HUMOCO_KEY_SUCCESSOR_V1";
-
 /// Default baseline proof-of-work difficulty in leading zero bits for `POST ?lock` (`0` = off).
 pub const DEFAULT_LOCK_POW_BASE_BITS: u32 = 0;
 

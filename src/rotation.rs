@@ -1024,14 +1024,14 @@ pub fn resolve_import_union(
         })
     };
 
-    let entry_has_valid_qc = |slot: [u8; 32], entry: &LockEntry, eh: [u8; 32]| -> bool {
+    let entry_max_valid_qc_rev = |slot: [u8; 32], entry: &LockEntry, eh: [u8; 32]| -> Option<u64> {
         let origin_rev = slot_origin_revs
             .get(&slot)
             .copied()
             .unwrap_or(active_manifest.revision);
         (origin_rev..=active_manifest.revision)
             .rev()
-            .any(|r| entry_has_qc_at_rev(slot, entry, eh, r))
+            .find(|&r| entry_has_qc_at_rev(slot, entry, eh, r))
     };
 
     let mut post_qc_entries: Vec<(u32, [u8; 32], [u8; 32], LockEntry)> = Vec::new();
@@ -1078,22 +1078,42 @@ pub fn resolve_import_union(
     }
 
     // Stage 2b (#7a): When competing child slots claim the same (parent_entry_hash, output_branch),
-    // a QC-backed winner prunes rival slots (and Stage 3 prunes their orphaned descendants).
+    // an unambiguous highest-revision QC-backed winner prunes rival slots (and Stage 3 prunes
+    // their orphaned descendants). Dual-QC across distinct slots stays unresolved/quarantined.
+    type BranchKey = ([u8; 32], u8);
+    type QcBranchCandidate = (u64, BTreeSet<[u8; 32]>);
     post_qc_entries.sort_by_key(|(d, s, eh, _)| (*d, *s, *eh));
-    let mut qc_claimed_branch_slot: BTreeMap<([u8; 32], u8), [u8; 32]> = BTreeMap::new();
+    let mut qc_branch_candidates: BTreeMap<BranchKey, QcBranchCandidate> = BTreeMap::new();
     for (_d, slot, eh, entry) in &post_qc_entries {
         if entry.depth > 0 {
             if let Some(parents) = matched_parents.get(eh) {
-                if entry_has_valid_qc(*slot, entry, *eh) {
+                if let Some(qc_rev) = entry_max_valid_qc_rev(*slot, entry, *eh) {
                     for &p_eh in parents {
-                        qc_claimed_branch_slot
+                        qc_branch_candidates
                             .entry((p_eh, entry.output_branch))
-                            .or_insert(*slot);
+                            .and_modify(|(best_rev, slots)| {
+                                if qc_rev > *best_rev {
+                                    *best_rev = qc_rev;
+                                    slots.clear();
+                                    slots.insert(*slot);
+                                } else if qc_rev == *best_rev {
+                                    slots.insert(*slot);
+                                }
+                            })
+                            .or_insert_with(|| (qc_rev, BTreeSet::from([*slot])));
                     }
                 }
             }
         }
     }
+    let qc_claimed_branch_slot: BTreeMap<([u8; 32], u8), [u8; 32]> = qc_branch_candidates
+        .into_iter()
+        .filter_map(|(k, (_, slots))| {
+            (slots.len() == 1)
+                .then(|| slots.into_iter().next().map(|win| (k, win)))
+                .flatten()
+        })
+        .collect();
 
     // Stage 3: Prune orphaned descendants whose losing causal parent was eliminated (#7c / #7a),
     // then propagate quarantine across any surviving descendants of unresolved conflicts so neither
@@ -1134,6 +1154,40 @@ pub fn resolve_import_union(
                 .unwrap_or(active_manifest.revision);
             for (_, eh) in entries_with_hash {
                 quarantined_entry_hashes.insert(*eh, slot_origin);
+            }
+        }
+    }
+    // Seed distinct competing child slots claiming the same (parent_entry_hash, output_branch).
+    type SlotEntryHashesMap = BTreeMap<[u8; 32], Vec<[u8; 32]>>;
+    let mut by_output_branch: BTreeMap<BranchKey, SlotEntryHashesMap> = BTreeMap::new();
+    for (slot, entries_with_hash) in &live_by_slot {
+        for (e, eh) in entries_with_hash {
+            if e.depth > 0 {
+                if let Some(&parent_eh) = parent_entry_hashes.get(eh) {
+                    by_output_branch
+                        .entry((parent_eh, e.output_branch))
+                        .or_default()
+                        .entry(*slot)
+                        .or_default()
+                        .push(*eh);
+                }
+            }
+        }
+    }
+    for (_, slot_map) in by_output_branch {
+        if slot_map.len() >= 2 {
+            let group_origin = slot_map
+                .keys()
+                .filter_map(|s| slot_origin_revs.get(s).copied())
+                .min()
+                .unwrap_or(active_manifest.revision);
+            for (_, ehs) in slot_map {
+                for eh in ehs {
+                    quarantined_entry_hashes
+                        .entry(eh)
+                        .and_modify(|rev| *rev = (*rev).min(group_origin))
+                        .or_insert(group_origin);
+                }
             }
         }
     }
@@ -2866,14 +2920,24 @@ mod tests {
             0,
         )
         .expect("#7a: competing non-QC child slots must succeed losslessly");
+        // R1-F3 (supersedes old #7a Single expectation): Competing non-QC child slots sharing
+        // (parent_entry_hash, ob=0) must be imported losslessly in `slots` AND quarantined as
+        // 1-entry Conflicts (preserving min(slot) in `output_claims`), so neither branch can obtain
+        // a clean singleton QC on the new committee.
         assert_eq!(union_non_qc.slots.len(), 3);
         assert_eq!(
             union_non_qc.slots.get(&child_b.slot),
-            Some(&ResolvedSlot::Single(Box::new(child_b.clone())))
+            Some(&ResolvedSlot::Conflict {
+                origin_rev: 1,
+                entries: vec![child_b.clone()],
+            })
         );
         assert_eq!(
             union_non_qc.slots.get(&child_b_conflict.slot),
-            Some(&ResolvedSlot::Single(Box::new(child_b_conflict.clone())))
+            Some(&ResolvedSlot::Conflict {
+                origin_rev: 1,
+                entries: vec![child_b_conflict.clone()],
+            })
         );
         assert_eq!(
             union_non_qc.output_claims.get(&(root_b_eh, 0)),
@@ -5171,5 +5235,160 @@ mod tests {
             Err("migration cert anchor_id mismatch")
         );
         let _ = (creator_mig_sk, sks);
+    }
+
+    #[test]
+    fn f3_distinct_competing_child_slots_same_output_branch_quarantined_and_dual_qc_ambiguous() {
+        let f = setup_conflict_descendant_fixture();
+        let sk_1a = SigningKey::from_bytes(&[0x42; 32]);
+        let slot_1a = derive_slot(&f.anchor_id, &[0x81; 32]);
+        let slot_1b = derive_slot(&f.anchor_id, &[0x82; 32]);
+        let slot_2a = derive_slot(&f.anchor_id, &[0x83; 32]);
+        let slot_2b = derive_slot(&f.anchor_id, &[0x84; 32]);
+
+        let a1 = make_test_entry(
+            f.anchor_id,
+            slot_1a,
+            f.slot_r,
+            0,
+            1,
+            0x31,
+            &sk_1a,
+            &f.sk_2a,
+            None,
+            None,
+        );
+        let b1 = make_test_entry(
+            f.anchor_id,
+            slot_1b,
+            f.slot_r,
+            0,
+            1,
+            0x32,
+            &sk_1a,
+            &f.sk_2b,
+            None,
+            None,
+        );
+        let a2 = make_test_entry(
+            f.anchor_id,
+            slot_2a,
+            slot_1a,
+            0,
+            2,
+            0x33,
+            &f.sk_2a,
+            &f.sk_leaf,
+            None,
+            None,
+        );
+        let b2 = make_test_entry(
+            f.anchor_id,
+            slot_2b,
+            slot_1b,
+            0,
+            2,
+            0x34,
+            &f.sk_2b,
+            &f.sk_leaf,
+            None,
+            None,
+        );
+
+        let snap_a = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk1,
+            vec![f.e_root.clone(), a1.clone(), a2.clone()],
+        );
+        let snap_b = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk3,
+            vec![f.e_root, b1.clone(), b2.clone()],
+        );
+
+        // Case A: Split-brain without QCs -> all 4 distinct competing slots MUST be quarantined.
+        let no_qc = resolve_import_union(
+            &f.anchor_id,
+            &f.rev1,
+            &f.prop12,
+            &[snap_a.clone(), snap_b.clone()],
+            &[],
+            0,
+        )
+        .unwrap();
+        for (label, slot) in [
+            ("slot_1a", slot_1a),
+            ("slot_1b", slot_1b),
+            ("slot_2a", slot_2a),
+            ("slot_2b", slot_2b),
+        ] {
+            assert!(
+                matches!(no_qc.slots.get(&slot), Some(ResolvedSlot::Conflict { .. })),
+                "F3 Case A: {label} competing on same (parent, ob=0) must be Conflict, got: {:?}",
+                no_qc.slots.get(&slot)
+            );
+        }
+
+        // Case B: Dual-QC ambiguity across distinct slots (S2 equivocated) -> BOTH remain Conflict.
+        let qc_a1 = QuorumCertificate {
+            slot: a1.slot,
+            child_lock: a1.child_lock,
+            receipts: vec![
+                sign_test_receipt(&f.sk1, f.anchor_id, f.q, &a1, 1),
+                sign_test_receipt(&f.sk2, f.anchor_id, f.q, &a1, 1),
+            ],
+        };
+        let qc_b1 = QuorumCertificate {
+            slot: b1.slot,
+            child_lock: b1.child_lock,
+            receipts: vec![
+                sign_test_receipt(&f.sk2, f.anchor_id, f.q, &b1, 1),
+                sign_test_receipt(&f.sk3, f.anchor_id, f.q, &b1, 1),
+            ],
+        };
+        let dual_qc = resolve_import_union(
+            &f.anchor_id,
+            &f.rev1,
+            &f.prop12,
+            &[snap_a.clone(), snap_b.clone()],
+            &[qc_a1.clone(), qc_b1],
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            dual_qc.slots.get(&slot_1a),
+            Some(ResolvedSlot::Conflict { .. })
+        ));
+        assert!(matches!(
+            dual_qc.slots.get(&slot_1b),
+            Some(ResolvedSlot::Conflict { .. })
+        ));
+
+        // Case C: Unique QC winner (a1 only) -> slot_1a & slot_2a promote to Single, b1 & b2 pruned.
+        let unique_qc = resolve_import_union(
+            &f.anchor_id,
+            &f.rev1,
+            &f.prop12,
+            &[snap_a, snap_b],
+            &[qc_a1],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            unique_qc.slots.get(&slot_1a),
+            Some(&ResolvedSlot::Single(Box::new(a1)))
+        );
+        assert_eq!(
+            unique_qc.slots.get(&slot_2a),
+            Some(&ResolvedSlot::Single(Box::new(a2)))
+        );
+        assert!(!unique_qc.slots.contains_key(&slot_1b));
+        assert!(!unique_qc.slots.contains_key(&slot_2b));
     }
 }

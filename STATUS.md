@@ -1,6 +1,6 @@
 # Project Status: `humoco-proto`
 
-**Version:** `v0.1.2`  
+**Version:** `v0.1.3`  
 **Last Updated:** 2026-12-07
 
 ## Overview

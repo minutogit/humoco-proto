@@ -580,13 +580,37 @@ impl CreatorHeartbeat {
     }
 }
 
+/// Authoritative provenance explaining why a slot sits in conflict quarantine (`SPEC.md` §6.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictProvenance {
+    /// Slot holds `>= 2` competing entries or participates directly in a distinct-slot
+    /// `(parent_entry_hash, output_branch)` branch conflict.
+    RootConflict,
+    /// Single-entry descendant quarantined solely because an ancestor conflict remained unresolved.
+    DescendantQuarantine,
+    /// Terminal conflict caused by an ambiguous same-revision dual-QC equivocation; never heals or promotes.
+    DualQcLocked,
+}
+
+impl ConflictProvenance {
+    /// Canonical single-byte wire tag used inside freeze and import state digests.
+    pub const fn tag_byte(self) -> u8 {
+        match self {
+            Self::RootConflict => 0x01,
+            Self::DescendantQuarantine => 0x02,
+            Self::DualQcLocked => 0x03,
+        }
+    }
+}
+
 /// Deterministic commitment over a server's locked entries and unresolved conflict pairs
 /// exported during Phase 1 (`?lock_freeze`).
 pub fn compute_freeze_state_hash(
     anchor_id: &[u8; 32],
     from_rev: u64,
     entries: &[LockEntry],
-    conflicts: &[(u64, Vec<LockEntry>)],
+    conflicts: &[(u64, ConflictProvenance, Vec<LockEntry>)],
 ) -> Result<[u8; 32], &'static str> {
     let mut single_items: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -594,9 +618,9 @@ pub fn compute_freeze_state_hash(
     }
     single_items.sort_unstable();
 
-    let mut conflict_items: Vec<([u8; 32], u64, Vec<[u8; 32]>)> =
-        Vec::with_capacity(conflicts.len());
-    for (origin_rev, group) in conflicts {
+    type FreezeConflictItem = ([u8; 32], u64, ConflictProvenance, Vec<[u8; 32]>);
+    let mut conflict_items: Vec<FreezeConflictItem> = Vec::with_capacity(conflicts.len());
+    for (origin_rev, provenance, group) in conflicts {
         if *origin_rev == 0 || *origin_rev > from_rev {
             return Err("conflict group origin_rev out of bounds");
         }
@@ -613,7 +637,7 @@ pub fn compute_freeze_state_hash(
         }
         hashes.sort_unstable();
         hashes.dedup();
-        conflict_items.push((slot, *origin_rev, hashes));
+        conflict_items.push((slot, *origin_rev, *provenance, hashes));
     }
     conflict_items.sort_unstable();
     for pair in conflict_items.windows(2) {
@@ -640,9 +664,10 @@ pub fn compute_freeze_state_hash(
             .unwrap_or(u64::MAX)
             .to_le_bytes(),
     );
-    for (slot, origin_rev, hashes) in conflict_items {
+    for (slot, origin_rev, provenance, hashes) in conflict_items {
         hasher.update(slot);
         hasher.update(origin_rev.to_le_bytes());
+        hasher.update([provenance.tag_byte()]);
         hasher.update(
             u64::try_from(hashes.len())
                 .unwrap_or(u64::MAX)
@@ -754,7 +779,7 @@ impl FreezeSnapshot {
     pub fn verify_with_entries(
         &self,
         entries: &[LockEntry],
-        conflicts: &[(u64, Vec<LockEntry>)],
+        conflicts: &[(u64, ConflictProvenance, Vec<LockEntry>)],
     ) -> Result<(), &'static str> {
         if !self.verify() {
             return Err("invalid FreezeSnapshot signature or metadata");
@@ -762,7 +787,7 @@ impl FreezeSnapshot {
         if let Some(brs) = self.bound_root_slot {
             for e in entries
                 .iter()
-                .chain(conflicts.iter().flat_map(|(_, g)| g.iter()))
+                .chain(conflicts.iter().flat_map(|(_, _, g)| g.iter()))
             {
                 if e.depth == 0 && e.slot != brs {
                     return Err("FreezeSnapshot contains depth-0 entry outside bound_root_slot");
@@ -783,6 +808,8 @@ impl FreezeSnapshot {
 pub struct ConflictGroupExport {
     /// Manifest revision (`1..=from_rev`) at which this conflict group originated.
     pub origin_rev: u64,
+    /// Authoritative provenance classifying root/branch conflicts vs. descendant quarantines vs. dual-QC locks.
+    pub provenance: ConflictProvenance,
     /// Conflicting entries encoded as canonical 1402-char wire hex.
     pub entries: Vec<String>,
 }
@@ -803,11 +830,13 @@ pub struct SnapshotExport {
 pub enum ResolvedSlot {
     /// Uncontested entry or conflict resolved cleanly by a verified `QuorumCertificate`.
     Single(Box<LockEntry>),
-    /// Multiple distinct spends on `slot` lacking any valid `QuorumCertificate`; preserves SST V5
-    /// and the manifest revision at which the conflict originated.
+    /// Multiple distinct spends on `slot` or quarantined branch/descendant lacking an unambiguous
+    /// `QuorumCertificate`; preserves SST V5, origin revision, and conflict provenance.
     Conflict {
         /// Earliest authoritative revision (`1..=active_manifest.revision`) of this conflict.
         origin_rev: u64,
+        /// Authoritative conflict provenance carried into `LOCK_CONFLICTS` and `HUMOCO_IMPORT_STATE_V1`.
+        provenance: ConflictProvenance,
         /// Distinct conflicting `LockEntry` spends preserved for SST V5 extraction.
         entries: Vec<LockEntry>,
     },
@@ -848,6 +877,7 @@ pub fn resolve_import_union(
     let mut candidate_entries: BTreeMap<(u32, [u8; 32], [u8; 32]), LockEntry> = BTreeMap::new();
     let mut export_conflict_origins: Vec<BTreeMap<[u8; 32], u64>> =
         Vec::with_capacity(exports.len());
+    let mut export_dual_qc_votes: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut resolved_bound_root: Option<[u8; 32]> = None;
 
     for export in exports {
@@ -881,7 +911,7 @@ pub fn resolve_import_union(
         for hex_s in &export.entries {
             decoded_entries.push(LockEntry::from_wire_hex(hex_s)?);
         }
-        let mut decoded_conflicts: Vec<(u64, Vec<LockEntry>)> =
+        let mut decoded_conflicts: Vec<(u64, ConflictProvenance, Vec<LockEntry>)> =
             Vec::with_capacity(export.conflicts.len());
         let mut slot_origins: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         for group in &export.conflicts {
@@ -891,15 +921,18 @@ pub fn resolve_import_union(
             }
             if let Some(first) = decoded_group.first() {
                 slot_origins.insert(first.slot, group.origin_rev);
+                if group.provenance == ConflictProvenance::DualQcLocked {
+                    *export_dual_qc_votes.entry(first.slot).or_insert(0) += 1;
+                }
             }
-            decoded_conflicts.push((group.origin_rev, decoded_group));
+            decoded_conflicts.push((group.origin_rev, group.provenance, decoded_group));
         }
         snap.verify_with_entries(&decoded_entries, &decoded_conflicts)?;
         export_conflict_origins.push(slot_origins);
 
         for entry in decoded_entries
             .into_iter()
-            .chain(decoded_conflicts.into_iter().flat_map(|(_, g)| g))
+            .chain(decoded_conflicts.into_iter().flat_map(|(_, _, g)| g))
         {
             let eh = entry.entry_hash()?;
             let req_bits = crate::crypto::required_lock_pow_bits(pow_base_bits, entry.depth);
@@ -984,6 +1017,10 @@ pub fn resolve_import_union(
     let f_both = active_committee
         .byzantine_tolerance()
         .min(active_committee.crash_tolerance());
+    let inherited_dual_qc_slots: HashSet<[u8; 32]> = export_dual_qc_votes
+        .into_iter()
+        .filter_map(|(slot, votes)| (votes > f_both).then_some(slot))
+        .collect();
     let mut slot_origin_revs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     for slot in verified_slots.keys() {
         let mut votes: Vec<u64> = export_conflict_origins
@@ -1035,6 +1072,7 @@ pub fn resolve_import_union(
     };
 
     let mut post_qc_entries: Vec<(u32, [u8; 32], [u8; 32], LockEntry)> = Vec::new();
+    let mut dual_qc_slots: HashSet<[u8; 32]> = HashSet::new();
     for (slot, mut entries_with_hash) in verified_slots {
         entries_with_hash.sort_by_key(|(_, eh)| *eh);
         if entries_with_hash.len() == 1 {
@@ -1043,6 +1081,13 @@ pub fn resolve_import_union(
                 .next()
                 .ok_or("empty slot list")?;
             post_qc_entries.push((e.depth, slot, eh, e));
+            continue;
+        }
+        if inherited_dual_qc_slots.contains(&slot) {
+            dual_qc_slots.insert(slot);
+            for (e, eh) in entries_with_hash {
+                post_qc_entries.push((e.depth, slot, eh, e));
+            }
             continue;
         }
 
@@ -1064,6 +1109,7 @@ pub fn resolve_import_union(
             }
             if matches.len() >= 2 {
                 ambiguous_same_rev = true;
+                dual_qc_slots.insert(slot);
                 break;
             }
         }
@@ -1083,10 +1129,16 @@ pub fn resolve_import_union(
     type BranchKey = ([u8; 32], u8);
     type QcBranchCandidate = (u64, BTreeSet<[u8; 32]>);
     post_qc_entries.sort_by_key(|(d, s, eh, _)| (*d, *s, *eh));
+    let mut branch_has_inherited_dual_qc: HashSet<BranchKey> = HashSet::new();
     let mut qc_branch_candidates: BTreeMap<BranchKey, QcBranchCandidate> = BTreeMap::new();
     for (_d, slot, eh, entry) in &post_qc_entries {
         if entry.depth > 0 {
             if let Some(parents) = matched_parents.get(eh) {
+                if inherited_dual_qc_slots.contains(slot) {
+                    for &p_eh in parents {
+                        branch_has_inherited_dual_qc.insert((p_eh, entry.output_branch));
+                    }
+                }
                 if let Some(qc_rev) = entry_max_valid_qc_rev(*slot, entry, *eh) {
                     for &p_eh in parents {
                         qc_branch_candidates
@@ -1106,10 +1158,16 @@ pub fn resolve_import_union(
             }
         }
     }
+    let mut dual_qc_branches: HashSet<BranchKey> = branch_has_inherited_dual_qc.clone();
+    for (k, (_, slots)) in &qc_branch_candidates {
+        if slots.len() >= 2 {
+            dual_qc_branches.insert(*k);
+        }
+    }
     let qc_claimed_branch_slot: BTreeMap<([u8; 32], u8), [u8; 32]> = qc_branch_candidates
         .into_iter()
         .filter_map(|(k, (_, slots))| {
-            (slots.len() == 1)
+            (slots.len() == 1 && !branch_has_inherited_dual_qc.contains(&k))
                 .then(|| slots.into_iter().next().map(|win| (k, win)))
                 .flatten()
         })
@@ -1146,8 +1204,10 @@ pub fn resolve_import_union(
     }
 
     let mut quarantined_entry_hashes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    let mut root_conflict_slots: HashSet<[u8; 32]> = HashSet::new();
     for (slot, entries_with_hash) in &live_by_slot {
         if entries_with_hash.len() >= 2 {
+            root_conflict_slots.insert(*slot);
             let slot_origin = slot_origin_revs
                 .get(slot)
                 .copied()
@@ -1174,14 +1234,19 @@ pub fn resolve_import_union(
             }
         }
     }
-    for (_, slot_map) in by_output_branch {
+    for (branch_key, slot_map) in by_output_branch {
         if slot_map.len() >= 2 {
             let group_origin = slot_map
                 .keys()
                 .filter_map(|s| slot_origin_revs.get(s).copied())
                 .min()
                 .unwrap_or(active_manifest.revision);
-            for (_, ehs) in slot_map {
+            let branch_is_dual_qc = dual_qc_branches.contains(&branch_key);
+            for (competing_slot, ehs) in slot_map {
+                root_conflict_slots.insert(competing_slot);
+                if branch_is_dual_qc {
+                    dual_qc_slots.insert(competing_slot);
+                }
                 for eh in ehs {
                     quarantined_entry_hashes
                         .entry(eh)
@@ -1249,10 +1314,19 @@ pub fn resolve_import_union(
                 .unwrap_or(active_manifest.revision);
             let origin_rev =
                 slot_quarantine_rev.map_or(slot_origin, |q_rev| q_rev.min(slot_origin));
+            let provenance = if dual_qc_slots.contains(&slot) && root_conflict_slots.contains(&slot)
+            {
+                ConflictProvenance::DualQcLocked
+            } else if root_conflict_slots.contains(&slot) {
+                ConflictProvenance::RootConflict
+            } else {
+                ConflictProvenance::DescendantQuarantine
+            };
             slots.insert(
                 slot,
                 ResolvedSlot::Conflict {
                     origin_rev,
+                    provenance,
                     entries,
                 },
             );
@@ -1297,12 +1371,13 @@ pub fn compute_import_union_state_hash(
             }
             ResolvedSlot::Conflict {
                 origin_rev,
+                provenance,
                 entries,
             } => {
                 if *origin_rev == 0 || *origin_rev > to_rev {
                     return Err("resolved conflict origin_rev out of bounds");
                 }
-                hasher.update([0x02]);
+                hasher.update([0x02, provenance.tag_byte()]);
                 hasher.update(origin_rev.to_le_bytes());
                 hasher.update(
                     u64::try_from(entries.len())
@@ -2206,7 +2281,11 @@ mod tests {
         );
         assert!(matches!(
             resolved.slots.get(&e2_a.slot),
-            Some(ResolvedSlot::Conflict { entries: v, origin_rev: 1 }) if v.len() == 2
+            Some(ResolvedSlot::Conflict {
+                entries: v,
+                origin_rev: 1,
+                provenance: ConflictProvenance::RootConflict,
+            }) if v.len() == 2
         ));
         assert!(union_has_unresolved_conflicts(&resolved));
 
@@ -2256,7 +2335,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             resolved_unhealed.slots.get(&e2_a.slot),
-            Some(ResolvedSlot::Conflict { entries: v, origin_rev: 1 }) if v.len() == 2
+            Some(ResolvedSlot::Conflict {
+                entries: v,
+                origin_rev: 1,
+                provenance: ConflictProvenance::RootConflict,
+            }) if v.len() == 2
         ));
         assert!(union_has_unresolved_conflicts(&resolved_unhealed));
     }
@@ -2929,6 +3012,7 @@ mod tests {
             union_non_qc.slots.get(&child_b.slot),
             Some(&ResolvedSlot::Conflict {
                 origin_rev: 1,
+                provenance: ConflictProvenance::RootConflict,
                 entries: vec![child_b.clone()],
             })
         );
@@ -2936,6 +3020,7 @@ mod tests {
             union_non_qc.slots.get(&child_b_conflict.slot),
             Some(&ResolvedSlot::Conflict {
                 origin_rev: 1,
+                provenance: ConflictProvenance::RootConflict,
                 entries: vec![child_b_conflict.clone()],
             })
         );
@@ -3166,7 +3251,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             unresolved.slots.get(&e_win.slot),
-            Some(ResolvedSlot::Conflict { entries: v, origin_rev: 2 }) if v.len() == 2
+            Some(ResolvedSlot::Conflict {
+                entries: v,
+                origin_rev: 2,
+                provenance: ConflictProvenance::RootConflict,
+            }) if v.len() == 2
         ));
 
         let legit_qc_rev2 = QuorumCertificate {
@@ -3399,7 +3488,11 @@ mod tests {
         .expect("#7b: mixed-depth entries sharing slot_shared must verify cleanly");
         assert!(matches!(
             union.slots.get(&slot_shared),
-            Some(ResolvedSlot::Conflict { entries: v, origin_rev: 1 }) if v.len() == 2
+            Some(ResolvedSlot::Conflict {
+                entries: v,
+                origin_rev: 1,
+                provenance: ConflictProvenance::RootConflict,
+            }) if v.len() == 2
         ));
     }
 
@@ -4231,7 +4324,7 @@ mod tests {
         q: u16,
         prop_hash: [u8; 32],
         entries: Vec<LockEntry>,
-        conflicts: Vec<(u64, Vec<LockEntry>)>,
+        conflicts: Vec<(u64, ConflictProvenance, Vec<LockEntry>)>,
     ) -> SnapshotExport {
         let state_hash =
             compute_freeze_state_hash(&anchor_id, from_rev, &entries, &conflicts).unwrap();
@@ -4260,8 +4353,9 @@ mod tests {
                 .collect(),
             conflicts: conflicts
                 .into_iter()
-                .map(|(origin_rev, group)| ConflictGroupExport {
+                .map(|(origin_rev, provenance, group)| ConflictGroupExport {
                     origin_rev,
+                    provenance,
                     entries: group
                         .into_iter()
                         .map(|e| e.to_wire_hex().unwrap())
@@ -4437,7 +4531,10 @@ mod tests {
             q,
             prop_hash,
             vec![],
-            vec![(1, carried_pair.clone()), (2, fresh_pair.clone())],
+            vec![
+                (1, ConflictProvenance::RootConflict, carried_pair.clone()),
+                (2, ConflictProvenance::RootConflict, fresh_pair.clone()),
+            ],
         );
         let exp2 = make_conflict_snap_export(
             &sks[1],
@@ -4446,7 +4543,10 @@ mod tests {
             q,
             prop_hash,
             vec![],
-            vec![(1, carried_pair), (2, fresh_pair)],
+            vec![
+                (1, ConflictProvenance::RootConflict, carried_pair),
+                (2, ConflictProvenance::RootConflict, fresh_pair),
+            ],
         );
 
         let qc_carried_rev1 = QuorumCertificate {
@@ -4482,7 +4582,11 @@ mod tests {
         );
         assert!(matches!(
             union.slots.get(&fresh_a.slot),
-            Some(ResolvedSlot::Conflict { origin_rev: 2, entries }) if entries.len() == 2
+            Some(ResolvedSlot::Conflict {
+                origin_rev: 2,
+                provenance: ConflictProvenance::RootConflict,
+                entries,
+            }) if entries.len() == 2
         ));
     }
 
@@ -4510,7 +4614,10 @@ mod tests {
             q,
             prop_hash,
             vec![],
-            vec![(1, g1.clone()), (2, g2.clone())],
+            vec![
+                (1, ConflictProvenance::RootConflict, g1.clone()),
+                (2, ConflictProvenance::RootConflict, g2.clone()),
+            ],
         );
         let exp2 = make_conflict_snap_export(
             &sks[1],
@@ -4519,7 +4626,10 @@ mod tests {
             q,
             prop_hash,
             vec![],
-            vec![(1, g1.clone()), (2, g2.clone())],
+            vec![
+                (1, ConflictProvenance::RootConflict, g1.clone()),
+                (2, ConflictProvenance::RootConflict, g2.clone()),
+            ],
         );
         let exp3 = make_conflict_snap_export(
             &sks[2],
@@ -4528,7 +4638,10 @@ mod tests {
             q,
             prop_hash,
             vec![],
-            vec![(1, g1), (1, g2)],
+            vec![
+                (1, ConflictProvenance::RootConflict, g1),
+                (1, ConflictProvenance::RootConflict, g2),
+            ],
         );
 
         let qc_1of1_rev1 = QuorumCertificate {
@@ -4554,11 +4667,19 @@ mod tests {
 
         assert!(matches!(
             union.slots.get(&e1_a.slot),
-            Some(ResolvedSlot::Conflict { origin_rev: 1, entries }) if entries.len() == 2
+            Some(ResolvedSlot::Conflict {
+                origin_rev: 1,
+                provenance: ConflictProvenance::RootConflict,
+                entries,
+            }) if entries.len() == 2
         ));
         assert!(matches!(
             union.slots.get(&e2_a.slot),
-            Some(ResolvedSlot::Conflict { origin_rev: 2, entries }) if entries.len() == 2
+            Some(ResolvedSlot::Conflict {
+                origin_rev: 2,
+                provenance: ConflictProvenance::RootConflict,
+                entries,
+            }) if entries.len() == 2
         ));
     }
 
@@ -4580,10 +4701,17 @@ mod tests {
             q,
             prop_hash,
             vec![],
-            vec![(2, pair.clone())],
+            vec![(2, ConflictProvenance::RootConflict, pair.clone())],
         );
-        let exp2 =
-            make_conflict_snap_export(&sks[1], anchor_id, 2, q, prop_hash, vec![], vec![(2, pair)]);
+        let exp2 = make_conflict_snap_export(
+            &sks[1],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![],
+            vec![(2, ConflictProvenance::RootConflict, pair)],
+        );
 
         let qc_a = QuorumCertificate {
             slot: ea.slot,
@@ -4613,7 +4741,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             union.slots.get(&ea.slot),
-            Some(ResolvedSlot::Conflict { origin_rev: 2, entries }) if entries.len() == 2
+            Some(ResolvedSlot::Conflict {
+                origin_rev: 2,
+                provenance: ConflictProvenance::DualQcLocked,
+                entries,
+            }) if entries.len() == 2
         ));
     }
 
@@ -4949,12 +5081,17 @@ mod tests {
         );
         assert!(matches!(
             unresolved.slots.get(&f.slot_1),
-            Some(ResolvedSlot::Conflict { origin_rev: 1, entries }) if entries.len() == 2
+            Some(ResolvedSlot::Conflict {
+                origin_rev: 1,
+                provenance: ConflictProvenance::RootConflict,
+                entries,
+            }) if entries.len() == 2
         ));
         assert_eq!(
             unresolved.slots.get(&f.slot_2a),
             Some(&ResolvedSlot::Conflict {
                 origin_rev: 1,
+                provenance: ConflictProvenance::DescendantQuarantine,
                 entries: vec![f.a2.clone()],
             }),
             "A2 child of unresolved conflict MUST be quarantined as 1-entry Conflict, not Single"
@@ -4963,6 +5100,7 @@ mod tests {
             unresolved.slots.get(&f.slot_2b),
             Some(&ResolvedSlot::Conflict {
                 origin_rev: 1,
+                provenance: ConflictProvenance::DescendantQuarantine,
                 entries: vec![f.b2],
             }),
             "B2 child of unresolved conflict MUST be quarantined as 1-entry Conflict, not Single"
@@ -4971,6 +5109,7 @@ mod tests {
             unresolved.slots.get(&f.slot_3a),
             Some(&ResolvedSlot::Conflict {
                 origin_rev: 1,
+                provenance: ConflictProvenance::DescendantQuarantine,
                 entries: vec![f.a3.clone()],
             }),
             "A3 grandchild of unresolved conflict MUST remain quarantined too"
@@ -5390,5 +5529,320 @@ mod tests {
         );
         assert!(!unique_qc.slots.contains_key(&slot_1b));
         assert!(!unique_qc.slots.contains_key(&slot_2b));
+    }
+
+    #[test]
+    fn test_previous_manifest_reconstructs_predecessor_and_rejects_rev1_or_tamper() {
+        let (anchor_id, _q, _creator_mig_sk, rev2, _sks) =
+            build_two_rev_test_chain(2, 3, 2, &[91, 92, 93]);
+        let prev = rev2.previous_manifest().expect("rev2 must yield rev1");
+        assert_eq!(prev.revision, 1);
+        assert_eq!(prev.rev1_anchor_id().unwrap(), anchor_id);
+        assert_eq!(
+            prev.previous_manifest(),
+            Err("previous_manifest requires revision >= 2 and non-empty migration_chain")
+        );
+
+        let mut tampered = rev2.clone();
+        tampered.issued_at_ms += 1_000;
+        assert_eq!(
+            tampered.previous_manifest(),
+            Err("manifest header fields do not match end of verified migration_chain")
+        );
+    }
+
+    #[test]
+    fn test_h3_1_resolve_import_union_assigns_distinct_provenance_and_binds_digests() {
+        let f = setup_conflict_descendant_fixture();
+        let sk_1a = SigningKey::from_bytes(&[0x42; 32]);
+        let sk_p2 = SigningKey::from_bytes(&[129; 32]);
+        let sk_gc = SigningKey::from_bytes(&[130; 32]);
+        let slot_p2 = derive_slot(&f.anchor_id, &[0x42; 32]);
+        let slot_carol = derive_slot(&f.anchor_id, &[0x43; 32]);
+        let slot_mallory = derive_slot(&f.anchor_id, &[0x44; 32]);
+        let slot_gc = derive_slot(&f.anchor_id, &[0x45; 32]);
+        let p_win = make_test_entry(
+            f.anchor_id,
+            slot_p2,
+            f.slot_r,
+            0,
+            1,
+            0x42,
+            &sk_1a,
+            &sk_p2,
+            None,
+            None,
+        );
+        let p_lose = make_test_entry(
+            f.anchor_id,
+            slot_p2,
+            f.slot_r,
+            0,
+            1,
+            0x4F,
+            &sk_1a,
+            &f.sk_2a,
+            None,
+            None,
+        );
+        let carol = make_test_entry(
+            f.anchor_id,
+            slot_carol,
+            slot_p2,
+            0,
+            2,
+            0x51,
+            &sk_p2,
+            &sk_gc,
+            None,
+            None,
+        );
+        let mallory = make_test_entry(
+            f.anchor_id,
+            slot_mallory,
+            slot_p2,
+            0,
+            2,
+            0x52,
+            &sk_p2,
+            &f.sk_2b,
+            None,
+            None,
+        );
+        let gc = make_test_entry(
+            f.anchor_id,
+            slot_gc,
+            slot_carol,
+            0,
+            3,
+            0x53,
+            &sk_gc,
+            &f.sk_leaf,
+            None,
+            None,
+        );
+
+        let snap1 = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk1,
+            vec![f.e_root.clone(), p_win, carol.clone(), gc],
+        );
+        let snap2 = make_test_snap_export(
+            f.anchor_id,
+            1,
+            f.q,
+            f.prop12_hash,
+            &f.sk2,
+            vec![f.e_root, p_lose, mallory],
+        );
+        let union = resolve_import_union(&f.anchor_id, &f.rev1, &f.prop12, &[snap1, snap2], &[], 0)
+            .unwrap();
+
+        assert!(matches!(
+            union.slots.get(&slot_p2),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::RootConflict,
+                ..
+            })
+        ));
+        assert!(matches!(
+            union.slots.get(&slot_carol),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::RootConflict,
+                ..
+            })
+        ));
+        assert!(matches!(
+            union.slots.get(&slot_mallory),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::RootConflict,
+                ..
+            })
+        ));
+        assert!(matches!(
+            union.slots.get(&slot_gc),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::DescendantQuarantine,
+                ..
+            })
+        ));
+
+        // Provenance must alter both HUMOCO_IMPORT_STATE_V1 and HUMOCO_FREEZE_STATE_V1 commitments.
+        let mut alt_slots = union.slots.clone();
+        match alt_slots.get_mut(&slot_gc) {
+            Some(ResolvedSlot::Conflict { provenance, .. }) => {
+                *provenance = ConflictProvenance::RootConflict;
+            }
+            other => panic!("expected Conflict at slot_gc, got {other:?}"),
+        }
+        assert_ne!(
+            union.imported_state_hash,
+            compute_import_union_state_hash(&f.anchor_id, 2, union.bound_root_slot, &alt_slots)
+                .unwrap()
+        );
+        assert_ne!(
+            compute_freeze_state_hash(
+                &f.anchor_id,
+                2,
+                &[],
+                &[(1, ConflictProvenance::RootConflict, vec![carol.clone()])]
+            )
+            .unwrap(),
+            compute_freeze_state_hash(
+                &f.anchor_id,
+                2,
+                &[],
+                &[(1, ConflictProvenance::DescendantQuarantine, vec![carol])]
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_h3_2_dual_qc_locked_inherits_via_byzantine_quorum_and_resists_single_forge() {
+        let (anchor_id, q, creator_mig_sk, rev2, sks) =
+            build_two_rev_test_chain(3, 4, 3, &[81, 82, 83, 84]);
+        let prop_2_to_3 =
+            make_signed_creator_prop_2_to_3(anchor_id, q, 3, rev2.servers.clone(), &creator_mig_sk);
+        let prop_hash = prop_2_to_3.core_digest().unwrap();
+        let sk_r = SigningKey::from_bytes(&[139; 32]);
+        let sk_p = SigningKey::from_bytes(&[140; 32]);
+        let sk_a = SigningKey::from_bytes(&[141; 32]);
+        let sk_b = SigningKey::from_bytes(&[142; 32]);
+        let slot_p = derive_slot(&anchor_id, &[0x61; 32]);
+        let slot_a = derive_slot(&anchor_id, &[0x62; 32]);
+        let slot_b = derive_slot(&anchor_id, &[0x63; 32]);
+        let ep = make_test_entry(
+            anchor_id,
+            slot_p,
+            [0; 32],
+            0,
+            0,
+            0x61,
+            &sk_r,
+            &sk_p,
+            None,
+            Some(&creator_mig_sk),
+        );
+        let ea = make_test_entry(
+            anchor_id, slot_a, slot_p, 0, 1, 0x62, &sk_p, &sk_a, None, None,
+        );
+        let eb = make_test_entry(
+            anchor_id, slot_b, slot_p, 0, 1, 0x63, &sk_p, &sk_b, None, None,
+        );
+
+        // 1) 1 Byzantine server claiming DualQcLocked in 3/4 (f_both=1) does NOT block unique QC healing.
+        let exp_hon1 = make_conflict_snap_export(
+            &sks[0],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (2, ConflictProvenance::RootConflict, vec![ea.clone()]),
+                (2, ConflictProvenance::RootConflict, vec![eb.clone()]),
+            ],
+        );
+        let exp_hon2 = make_conflict_snap_export(
+            &sks[1],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (2, ConflictProvenance::RootConflict, vec![ea.clone()]),
+                (2, ConflictProvenance::RootConflict, vec![eb.clone()]),
+            ],
+        );
+        let exp_byz = make_conflict_snap_export(
+            &sks[2],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (2, ConflictProvenance::DualQcLocked, vec![ea.clone()]),
+                (2, ConflictProvenance::DualQcLocked, vec![eb.clone()]),
+            ],
+        );
+        let qc_a = QuorumCertificate {
+            slot: ea.slot,
+            child_lock: ea.child_lock,
+            receipts: [0, 1, 2]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 2))
+                .collect(),
+        };
+        let healed = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &[exp_hon1, exp_hon2, exp_byz],
+            std::slice::from_ref(&qc_a),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            healed.slots.get(&slot_a),
+            Some(&ResolvedSlot::Single(Box::new(ea.clone())))
+        );
+        assert!(!healed.slots.contains_key(&slot_b));
+
+        // 2) >= 2 snapshots carrying DualQcLocked (> f_both) block single-QC laundering across Rev 2->3.
+        let exp_dq1 = make_conflict_snap_export(
+            &sks[0],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (2, ConflictProvenance::DualQcLocked, vec![ea.clone()]),
+                (2, ConflictProvenance::DualQcLocked, vec![eb.clone()]),
+            ],
+        );
+        let exp_dq2 = make_conflict_snap_export(
+            &sks[1],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (2, ConflictProvenance::DualQcLocked, vec![ea]),
+                (2, ConflictProvenance::DualQcLocked, vec![eb]),
+            ],
+        );
+        let exp_dq3 =
+            make_conflict_snap_export(&sks[2], anchor_id, 2, q, prop_hash, vec![ep], vec![]);
+        let blocked = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &[exp_dq1, exp_dq2, exp_dq3],
+            &[qc_a],
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            blocked.slots.get(&slot_a),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::DualQcLocked,
+                ..
+            })
+        ));
+        assert!(matches!(
+            blocked.slots.get(&slot_b),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::DualQcLocked,
+                ..
+            })
+        ));
     }
 }

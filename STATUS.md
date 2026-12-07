@@ -1,7 +1,7 @@
 # Project Status: `humoco-proto`
 
 **Version:** `v0.1.2`  
-**Last Updated:** 2026-12-05
+**Last Updated:** 2026-12-07
 
 ## Overview
 Canonical wire formats, SHA-256 / HMAC-SHA256 / SHA3-256 / Ed25519 domain separators, quarterly retention utilities, and `#![forbid(unsafe_code)]` zero-trust Sync Lock verifiers shared across `human-money-core`, `humoco-sync`, and transitively `human-money-app` (prefix-free `did:key` protocol, `SST V5`, `701B` `LockEntry`).
@@ -10,6 +10,7 @@ Canonical wire formats, SHA-256 / HMAC-SHA256 / SHA3-256 / Ed25519 domain separa
 
 | ID | Task | Status | Notes |
 |---|---|---|---|
+| `PROTO-008` | `ConflictProvenance` wire commitment & `AnchorManifest::previous_manifest` (`v0.1.2`) | ✅ **Done** | Added `ConflictProvenance` (`RootConflict`, `DescendantQuarantine`, `DualQcLocked`) across `ConflictGroupExport`, `ResolvedSlot::Conflict`, `compute_freeze_state_hash`, `compute_import_union_state_hash`, and `resolve_import_union` (with Byzantine-safe `votes > f_both` `DualQcLocked` cross-rotation inheritance and distinct-slot provenance separation); added `AnchorManifest::previous_manifest` for self-contained `Finalize` validation |
 | `PROTO-007` | SST V5 (`HMC_TX_AUTH_V5_DOMAIN`, `701B LockEntry`), `manifest_revision` / `write_url` binding & verifier hardening (`v0.1.2`) | ✅ **Done** | Upgraded wire format to `HMC_TX_AUTH_V5_DOMAIN` & `701B LockEntry`; bound `manifest_revision` into `LockReceipt`/QC verification (`357d51d`) and `write_url` into `SyncRevocationNotice` (`2704c42`); bound `expected_entry_hash`, allowed `write_seq=0` `ConflictSeen`, and enforced same-revision equivocation checks (`0d93a10`) |
 | `PROTO-006` | Pure committee growth verifier (`is_pure_committee_growth`) & monotone quorum floor (`v0.1.2`) | ✅ **Done** | Added `is_pure_committee_growth` in `src/rotation.rs` (preserving `N=1 -> 2/3` auto-growth while rejecting non-additive committee replacements/shrinkage for 0s timelocks) and enforced monotone quorum floor (`threshold >= 2` cannot drop below `2` when `guarantor_mig_pubs` is empty) in `verify_nomination_binding`, with regression test `test_k4_pure_growth_and_monotone_quorum_floor`; verified `cargo fmt --all -- --check`, `cargo clippy --all-targets --offline -- -D warnings` (0 warnings), and `20/20` unit tests passing |
 | `PROTO-005` | Pubkey-only `anchor_id` canonical hashing & URL-independent `ServerEntry::same_identity` | ✅ **Done** | Clean break excluding `write_url`/`read_url` from `ServerEntry::write_canonical` (`anchor_id` / `AnchorManifest`) and using key-based `ServerEntry::same_identity` in `rotation.rs` so Sync-Lock domain relocations preserve existing committee `anchor_id`s without committee rotation; verified with `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` (0 warnings), and `19/19` tests passing |

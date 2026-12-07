@@ -256,6 +256,39 @@ impl AnchorManifest {
         self.verify_chain_report().map(|r| r.anchor_id)
     }
 
+    /// Reconstructs and cryptographically verifies the immediate predecessor manifest (`from_rev`)
+    /// from `self.migration_chain` (`self.revision >= 2`).
+    pub fn previous_manifest(&self) -> Result<Self, &'static str> {
+        self.validate_local()?;
+        let (last_cert, prefix_certs) = self
+            .migration_chain
+            .split_last()
+            .ok_or("previous_manifest requires revision >= 2 and non-empty migration_chain")?;
+        let genesis = self
+            .migration_chain
+            .first()
+            .and_then(|c| c.genesis_manifest.as_deref())
+            .ok_or("multi-revision manifest missing genesis_manifest in migration_chain[0]")?;
+        genesis.validate_local()?;
+        if genesis.revision != 1 {
+            return Err("migration_chain[0].genesis_manifest must be revision 1");
+        }
+        let anchor_id = genesis.rev1_anchor_id()?;
+        let mut current = genesis.clone();
+        for cert in prefix_certs {
+            let (next, _) = cert.verify_step_with_verified_prev(&anchor_id, &current)?;
+            current = next;
+        }
+        if current.revision != last_cert.proposal.from_rev {
+            return Err("previous_manifest revision mismatch with latest MigrationCert");
+        }
+        let (expected_self, _) = last_cert.verify_step_with_verified_prev(&anchor_id, &current)?;
+        if !expected_self.same_identity(self) {
+            return Err("manifest header fields do not match end of verified migration_chain");
+        }
+        Ok(current)
+    }
+
     /// Verifies that this manifest cryptographically links back to `expected_anchor_id` at Genesis Rev 1.
     pub fn verify_anchor_id(
         &self,

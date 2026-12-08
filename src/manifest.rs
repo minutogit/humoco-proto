@@ -164,8 +164,6 @@ pub struct AnchorManifest {
     pub threshold: u8,
     /// Active Sync Lock committee servers (`1 <= N <= 5`).
     pub servers: Vec<ServerEntry>,
-    /// Pre-declared standby successor servers ordered per nominator.
-    pub successors: Vec<ServerEntry>,
     /// Creator and co-signer migration authorization public keys.
     pub authority: AnchorAuthority,
     /// Ordered migration certificates linking Genesis Revision 1 to `revision` (empty when `revision == 1`).
@@ -177,6 +175,23 @@ pub struct AnchorManifest {
 }
 
 impl AnchorManifest {
+    /// Returns the sorted list of active co-signer indices (`prev_cnt > 0` in `self.servers`, B3).
+    pub fn active_cosigner_indices(&self) -> Vec<u8> {
+        let mut active = Vec::new();
+        for idx_usize in 0..self.authority.cosigner_mig_pubs.len() {
+            if let Ok(idx) = u8::try_from(idx_usize) {
+                if self
+                    .servers
+                    .iter()
+                    .any(|s| s.nominated_by == NominatedBy::Cosigner(idx))
+                {
+                    active.push(idx);
+                }
+            }
+        }
+        active
+    }
+
     /// Validates structural fields, committee bounds, authority keys, URLs, and chain length
     /// without recursing into embedded `migration_chain` certificates.
     pub fn validate_local(&self) -> Result<(), &'static str> {
@@ -204,18 +219,6 @@ impl AnchorManifest {
         let cosigner_count = self.authority.cosigner_mig_pubs.len();
         for server in &self.servers {
             server.validate(cosigner_count)?;
-        }
-        for (i, succ) in self.successors.iter().enumerate() {
-            succ.validate(cosigner_count)?;
-            if committee.contains(&succ.lock_pub) {
-                return Err("successor lock_pub already active in committee");
-            }
-            if self.successors[..i]
-                .iter()
-                .any(|prev| prev.lock_pub == succ.lock_pub)
-            {
-                return Err("duplicate successor lock_pub");
-            }
         }
         Ok(())
     }
@@ -381,12 +384,6 @@ impl AnchorManifest {
         for server in &self.servers {
             server.write_canonical(&mut buf);
         }
-        let succ_count =
-            u16::try_from(self.successors.len()).map_err(|_| "successor count overflow")?;
-        buf.extend_from_slice(&succ_count.to_le_bytes());
-        for succ in &self.successors {
-            succ.write_canonical(&mut buf);
-        }
         buf.extend_from_slice(&self.authority.creator_mig_pub);
         let g_count = u8::try_from(self.authority.cosigner_mig_pubs.len())
             .map_err(|_| "cosigner count overflow")?;
@@ -401,7 +398,7 @@ impl AnchorManifest {
     }
 
     /// Returns `true` when two manifests share identical revision, threshold, authority,
-    /// `issued_at_ms`, retention quarter, and ordered active/successor server identities
+    /// `issued_at_ms`, retention quarter, and ordered active server identities
     /// (`same_identity`), ignoring mutable server locator URLs and locator signatures.
     pub fn same_identity(&self, other: &Self) -> bool {
         self.revision == other.revision
@@ -414,12 +411,6 @@ impl AnchorManifest {
                 .servers
                 .iter()
                 .zip(&other.servers)
-                .all(|(a, b)| a.same_identity(b))
-            && self.successors.len() == other.successors.len()
-            && self
-                .successors
-                .iter()
-                .zip(&other.successors)
                 .all(|(a, b)| a.same_identity(b))
     }
 
@@ -495,13 +486,8 @@ impl AnchorManifest {
             return Err("candidate manifest does not match local manifest revision history");
         }
         let mut changed = false;
-        for cur in self.servers.iter_mut().chain(self.successors.iter_mut()) {
-            if let Some(cand) = candidate
-                .servers
-                .iter()
-                .chain(candidate.successors.iter())
-                .find(|s| s.lock_pub == cur.lock_pub)
-            {
+        for cur in &mut self.servers {
+            if let Some(cand) = candidate.servers.iter().find(|s| s.lock_pub == cur.lock_pub) {
                 if cand.locator_issued_at > cur.locator_issued_at {
                     cur.write_url = cand.write_url.clone();
                     cur.read_url = cand.read_url.clone();
@@ -674,7 +660,6 @@ mod tests {
                 sample_server(2, NominatedBy::Cosigner(0)),
                 sample_server(3, NominatedBy::Cosigner(0)),
             ],
-            successors: vec![sample_server(4, NominatedBy::Cosigner(0))],
             authority: AnchorAuthority {
                 creator_mig_pub,
                 cosigner_mig_pubs: vec![g0_mig_pub],
@@ -931,7 +916,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -947,14 +931,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let p_hash = prop.core_digest().unwrap();
         let imported_hash = compute_import_union_state_hash(
             &anchor_id,
@@ -1000,7 +983,6 @@ mod tests {
             revision: 2,
             threshold: 2,
             servers: vec![s1.clone(), s2, s3.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -1014,7 +996,6 @@ mod tests {
             revision: 2,
             threshold: 2,
             servers: vec![s1, s2_moved, s3],
-            successors: Vec::new(),
             authority: alice_rev2.authority.clone(),
             migration_chain: vec![cert_bob],
             issued_at_ms: 1_760_100_000_000,
@@ -1025,7 +1006,7 @@ mod tests {
 
     fn sign_rev2_migration_cert(
         rev1: &AnchorManifest,
-        creator_mig_sk: &SigningKey,
+        proposer_sk: &SigningKey,
         lock_sks: &[&SigningKey; 3],
         imported_state_hash: [u8; 32],
         proposed_at: u64,
@@ -1038,29 +1019,20 @@ mod tests {
         } else {
             rev1.migration_chain[0].anchor_id
         };
-        let mut new_servers = rev1.servers.clone();
-        let mut new_successors = rev1.successors.clone();
-        if matches!(initiator, crate::rotation::ProposalInitiator::HolderStandby)
-            && !new_successors.is_empty()
-        {
-            new_servers[2] = new_successors.remove(0);
-        }
+        let new_servers = rev1.servers.clone();
         let mut prop = MigrationProposal {
             anchor_id,
             from_rev: rev1.revision,
             to_rev: rev1.revision + 1,
             new_threshold: rev1.threshold,
             new_servers,
-            new_successors,
             retain_until_quarter: rev1.retain_until_quarter,
             proposed_at,
             initiator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        if matches!(initiator, crate::rotation::ProposalInitiator::Creator) {
-            prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
-        }
+        prop.proposer_sig = proposer_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let p_hash = prop.core_digest().unwrap();
         let import_acks: Vec<ImportAck> = lock_sks
             .iter()
@@ -1303,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn test_latest_creator_activity_secs_tracks_creator_certs_and_ignores_standby() {
+    fn test_latest_creator_activity_secs_tracks_creator_certs_and_ignores_cosigner_takeover() {
         use crate::rotation::ProposalInitiator;
         let (_anchor_id, alice_rev2, _) = build_two_rev2_manifests_fixture();
         assert_eq!(
@@ -1311,64 +1283,52 @@ mod tests {
             1_760_100_000
         );
 
-        let mut genesis_with_standby = alice_rev2.migration_chain[0]
+        let mut genesis_with_cosigner = alice_rev2.migration_chain[0]
             .genesis_manifest
             .as_deref()
             .unwrap()
             .clone();
-        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
-        let adm4 = SigningKey::from_bytes(&[237; 32]);
+        let cosigner_mig_sk = SigningKey::from_bytes(&[239; 32]);
+        genesis_with_cosigner
+            .authority
+            .cosigner_mig_pubs
+            .push(cosigner_mig_sk.verifying_key().to_bytes());
+        genesis_with_cosigner.servers[2].nominated_by = NominatedBy::Cosigner(0);
         let sk1 = SigningKey::from_bytes(&[234; 32]);
         let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let sk4 = SigningKey::from_bytes(&[238; 32]);
-        let msg4 = crate::crypto::format_lock_delegate_message(
-            &adm4.verifying_key().to_bytes(),
-            &sk4.verifying_key().to_bytes(),
-            "https://s4.example/sync.php",
-            "https://s4.example",
-            1_760_000_000,
-        );
-        genesis_with_standby.successors.push(ServerEntry {
-            admin_pub: adm4.verifying_key().to_bytes(),
-            lock_pub: sk4.verifying_key().to_bytes(),
-            write_url: "https://s4.example/sync.php".into(),
-            read_url: "https://s4.example".into(),
-            nominated_by: NominatedBy::Creator,
-            locator_issued_at: 1_760_000_000,
-            locator_sig: adm4.sign(msg4.as_bytes()).to_bytes(),
-        });
-        let standby_anchor = genesis_with_standby.rev1_anchor_id().unwrap();
+        let sk3 = SigningKey::from_bytes(&[236; 32]);
+        let anchor = genesis_with_cosigner.rev1_anchor_id().unwrap();
         assert_eq!(
-            genesis_with_standby.latest_creator_activity_secs().unwrap(),
+            genesis_with_cosigner.latest_creator_activity_secs().unwrap(),
             1_760_000_000
         );
-        let standby_cert = sign_rev2_migration_cert(
-            &genesis_with_standby,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk4],
+        let cosig_cert = sign_rev2_migration_cert(
+            &genesis_with_cosigner,
+            &cosigner_mig_sk,
+            &[&sk1, &sk2, &sk3],
             [0x44; 32],
             1_760_200_000,
-            ProposalInitiator::HolderStandby,
+            ProposalInitiator::Cosigner { cosigner_index: 0 },
             [0, 1],
         );
-        let (mut standby_rev2, _) = standby_cert
-            .verify_step(&standby_anchor, &genesis_with_standby)
+        let (mut cosig_rev2, _) = cosig_cert
+            .verify_step(&anchor, &genesis_with_cosigner)
             .unwrap();
         assert_eq!(
-            standby_rev2.latest_creator_activity_secs().unwrap(),
+            cosig_rev2.latest_creator_activity_secs().unwrap(),
             1_760_000_000
         );
 
         // Malformed Rev-1 carrying non-empty migration_chain must be rejected
-        let mut bad_rev1 = genesis_with_standby;
-        bad_rev1.migration_chain.push(standby_cert);
+        let mut bad_rev1 = genesis_with_cosigner;
+        bad_rev1.migration_chain.push(cosig_cert);
         assert_eq!(
             bad_rev1.latest_creator_activity_secs(),
             Err("revision 1 manifest must have empty migration_chain")
         );
-        standby_rev2.issued_at_ms += 1;
+        cosig_rev2.issued_at_ms += 1;
         assert_eq!(
-            standby_rev2.latest_creator_activity_secs(),
+            cosig_rev2.latest_creator_activity_secs(),
             Err("manifest header fields do not match end of verified migration_chain")
         );
     }

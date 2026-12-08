@@ -1253,7 +1253,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: vec![],
             authority: crate::manifest::AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],
@@ -1269,15 +1268,14 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_050_000,
             initiator: crate::rotation::ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
         let prop_hash = prop.core_digest().unwrap();
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop_hash).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop_hash).to_bytes();
         let imp_hash = crate::rotation::compute_import_union_state_hash(
             &anchor_id,
             2,
@@ -1324,7 +1322,6 @@ mod tests {
             revision: 2,
             threshold: 2,
             servers: vec![s1, s2, s3],
-            successors: vec![],
             authority: crate::manifest::AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],

@@ -9,27 +9,25 @@ use crate::crypto::{
 };
 use crate::manifest::{AnchorAuthority, AnchorManifest, NominatedBy, ServerEntry};
 use crate::types::{
-    decode_hex_fixed, serde_hex_32, serde_hex_64, serde_hex_opt_32, serde_hex_opt_64,
-    LockCommittee, LockPubKey, QuorumCertificate,
+    decode_hex_fixed, serde_hex_32, serde_hex_64, serde_hex_opt_32, LockCommittee, LockPubKey,
+    QuorumCertificate,
 };
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// Party initiating a committee rotation proposal (`Concept` §5.4).
+/// Party initiating a committee rotation proposal (`Law 3` — Creator or active Co-signer only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProposalInitiator {
     /// Voucher creator signed with `creator_mig_sk`.
     Creator,
-    /// Co-signer at `cosigner_index` in `AnchorAuthority::cosigner_mig_pubs` after 30d creator inactivity.
+    /// Active co-signer at `cosigner_index` in `AnchorAuthority::cosigner_mig_pubs` after 30d creator inactivity.
     Cosigner {
         /// Index into `AnchorAuthority::cosigner_mig_pubs`.
         cosigner_index: u8,
     },
-    /// Any voucher holder promoting pre-declared `successors` matching the failed slot's `NominatedBy`.
-    HolderStandby,
 }
 
 impl ProposalInitiator {
@@ -40,7 +38,6 @@ impl ProposalInitiator {
                 out.push(0x01);
                 out.push(cosigner_index);
             }
-            Self::HolderStandby => out.push(0x02),
         }
     }
 }
@@ -58,7 +55,7 @@ pub struct CosignerCosig {
 /// Result of checking [`verify_nomination_binding`] on a rotation proposal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NominationCheckOutcome {
-    /// `true` if any `Cosigner(i)` slot had to be shrunk without co-signature / standby replacement.
+    /// `true` if any `Cosigner(i)` slot had to be shrunk without co-signature.
     pub cosigner_protection_reduced: bool,
 }
 
@@ -76,17 +73,15 @@ pub struct MigrationProposal {
     pub new_threshold: u8,
     /// Ordered target committee members (`1 <= N <= 5`).
     pub new_servers: Vec<ServerEntry>,
-    /// Remaining standby successor servers per nominator.
-    pub new_successors: Vec<ServerEntry>,
     /// Immutable bucket retention quarter (`must equal prev_manifest.retain_until_quarter`).
     pub retain_until_quarter: u16,
     /// Proposal creation timestamp in UTC Unix seconds (starts the 72h timelock).
     pub proposed_at: u64,
-    /// Role initiating the rotation (`Creator`, `Cosigner`, or `HolderStandby`).
+    /// Role initiating the rotation (`Creator` or active `Cosigner`).
     pub initiator: ProposalInitiator,
-    /// Proposer Ed25519 signature over [`Self::core_digest`]; `None` iff `HolderStandby`.
-    #[serde(with = "serde_hex_opt_64")]
-    pub proposer_sig: Option<[u8; 64]>,
+    /// Mandatory proposer Ed25519 signature over [`Self::core_digest`].
+    #[serde(with = "serde_hex_64")]
+    pub proposer_sig: [u8; 64],
     /// Optional co-signer co-signatures over [`Self::core_digest`].
     pub cosigner_cosigs: Vec<CosignerCosig>,
 }
@@ -118,12 +113,6 @@ impl MigrationProposal {
             u8::try_from(self.new_servers.len()).map_err(|_| "new_servers count overflow")?;
         buf.push(server_count);
         for s in &self.new_servers {
-            s.write_canonical(&mut buf);
-        }
-        let succ_count = u16::try_from(self.new_successors.len())
-            .map_err(|_| "new_successors count overflow")?;
-        buf.extend_from_slice(&succ_count.to_le_bytes());
-        for s in &self.new_successors {
             s.write_canonical(&mut buf);
         }
         buf.extend_from_slice(&self.retain_until_quarter.to_le_bytes());
@@ -161,50 +150,37 @@ impl MigrationProposal {
         if self.retain_until_quarter != prev_manifest.retain_until_quarter {
             return Err("proposal must preserve retain_until_quarter");
         }
-        let committee = self.new_committee()?;
+        let _committee = self.new_committee()?;
         let cosigner_count = prev_manifest.authority.cosigner_mig_pubs.len();
         for server in &self.new_servers {
             server.validate(cosigner_count)?;
-        }
-        for (i, succ) in self.new_successors.iter().enumerate() {
-            succ.validate(cosigner_count)?;
-            if committee.contains(&succ.lock_pub) {
-                return Err("proposal successor lock_pub already in active new_servers");
-            }
-            if self.new_successors[..i]
-                .iter()
-                .any(|p| p.lock_pub == succ.lock_pub)
-            {
-                return Err("duplicate proposal successor lock_pub");
-            }
         }
 
         let digest = self.core_digest()?;
         match self.initiator {
             ProposalInitiator::Creator => {
-                let sig = self
-                    .proposer_sig
-                    .ok_or("creator proposal requires proposer_sig")?;
-                if !verify_ed25519_strict(&prev_manifest.authority.creator_mig_pub, &digest, &sig) {
+                if !verify_ed25519_strict(
+                    &prev_manifest.authority.creator_mig_pub,
+                    &digest,
+                    &self.proposer_sig,
+                ) {
                     return Err("invalid creator proposer_sig");
                 }
             }
             ProposalInitiator::Cosigner { cosigner_index } => {
-                let sig = self
-                    .proposer_sig
-                    .ok_or("cosigner proposal requires proposer_sig")?;
                 let g_pub = prev_manifest
                     .authority
                     .cosigner_mig_pubs
                     .get(usize::from(cosigner_index))
                     .ok_or("cosigner_index out of range")?;
-                if !verify_ed25519_strict(g_pub, &digest, &sig) {
+                if !verify_ed25519_strict(g_pub, &digest, &self.proposer_sig) {
                     return Err("invalid cosigner proposer_sig");
                 }
-            }
-            ProposalInitiator::HolderStandby => {
-                if self.proposer_sig.is_some() || !self.cosigner_cosigs.is_empty() {
-                    return Err("holder standby proposal must not carry authority signatures");
+                if !prev_manifest
+                    .active_cosigner_indices()
+                    .contains(&cosigner_index)
+                {
+                    return Err("inactive cosigner cannot initiate rotation");
                 }
             }
         }
@@ -228,22 +204,6 @@ impl MigrationProposal {
     }
 }
 
-fn server_slices_same_identity<'a, I1, I2>(a: I1, b: I2) -> bool
-where
-    I1: IntoIterator<Item = &'a ServerEntry>,
-    I2: IntoIterator<Item = &'a ServerEntry>,
-{
-    let mut ia = a.into_iter();
-    let mut ib = b.into_iter();
-    loop {
-        match (ia.next(), ib.next()) {
-            (Some(sa), Some(sb)) if sa.same_identity(sb) => continue,
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
-}
-
 /// Returns `true` iff `proposal` strictly expands `prev_manifest` by preserving every existing
 /// active server identity while increasing committee size and keeping `new_threshold >= prev.threshold`.
 pub fn is_pure_committee_growth(
@@ -260,51 +220,27 @@ pub fn is_pure_committee_growth(
         })
 }
 
-/// Pure verifier enforcing Concept §5.4 nomination-binding across revisions:
+/// Pure verifier enforcing Law 3 + B3 nomination-binding across revisions:
 ///
-/// - A `HolderStandby` proposal may only swap active slots with the next declared standby
-///   successor of the same `NominatedBy` origin while leaving threshold and committee size intact.
-/// - A `Cosigner(i)` seat cannot be reassigned to an unendorsed server or replaced by a creator
-///   server unless co-signer `i` co-signed or a declared `Cosigner(i)` successor is promoted
-///   in declaration order; if no successors remain, the seat may only shrink (flagging
-///   `cosigner_protection_reduced`) without increasing creator-seat count.
+/// - Only the `Creator` and active `Cosigner(i)` roles (those still holding `>= 1` active seat in
+///   `prev_manifest.servers`) participate in unanimity, threshold changes, seat expansion, and
+///   30-day emergency takeover (permanently removed/dead co-signers never deadlock future rotations).
+/// - An unsigned role's seats may only remain unchanged or shrink (never be replaced or expanded);
+///   shrinking a `Cosigner(i)` seat without co-signature flags `cosigner_protection_reduced`.
+/// - During unanimous active co-signer 30-day emergency takeover (`new_creator_cnt == 0`), active
+///   co-signers may keep committee size in `prev_manifest.threshold..=prev_manifest.servers.len()`.
 pub fn verify_nomination_binding(
     prev_manifest: &AnchorManifest,
     proposal: &MigrationProposal,
 ) -> Result<NominationCheckOutcome, &'static str> {
-    if proposal.initiator == ProposalInitiator::HolderStandby {
-        if proposal.new_threshold != prev_manifest.threshold
-            || proposal.new_servers.len() != prev_manifest.servers.len()
-        {
-            return Err("holder standby rotation cannot alter committee size or threshold");
-        }
-        if server_slices_same_identity(&proposal.new_servers, &prev_manifest.servers) {
-            return Err("holder standby rotation must replace at least one server");
-        }
-        let mut standby_pool = prev_manifest.successors.clone();
-        for (old_s, new_s) in prev_manifest.servers.iter().zip(&proposal.new_servers) {
-            if new_s.same_identity(old_s) {
-                continue;
-            }
-            let next_pos = standby_pool
-                .iter()
-                .position(|cand| cand.nominated_by == old_s.nominated_by)
-                .ok_or("no declared standby successor available for slot origin")?;
-            let expected_succ = standby_pool.remove(next_pos);
-            if !new_s.same_identity(&expected_succ) {
-                return Err("holder standby rotation must promote the next declared successor");
-            }
-        }
-        if !server_slices_same_identity(&proposal.new_successors, &standby_pool) {
-            return Err("holder standby rotation must remove exactly the promoted successors");
-        }
-        return Ok(NominationCheckOutcome {
-            cosigner_protection_reduced: false,
-        });
-    }
-
     let mut signed_cosigners = HashSet::new();
     if let ProposalInitiator::Cosigner { cosigner_index } = proposal.initiator {
+        if !prev_manifest
+            .active_cosigner_indices()
+            .contains(&cosigner_index)
+        {
+            return Err("inactive cosigner cannot initiate rotation");
+        }
         signed_cosigners.insert(cosigner_index);
     }
     for cosig in &proposal.cosigner_cosigs {
@@ -313,24 +249,19 @@ pub fn verify_nomination_binding(
 
     let creator_signed = matches!(proposal.initiator, ProposalInitiator::Creator);
     let mut reduced = false;
-    let mut all_cosigners_signed = true;
 
     for idx_usize in 0..prev_manifest.authority.cosigner_mig_pubs.len() {
         let g_idx = u8::try_from(idx_usize).map_err(|_| "cosigner count overflow")?;
         let role = NominatedBy::Cosigner(g_idx);
-        let role_signed = signed_cosigners.contains(&g_idx);
-        if !role_signed {
-            all_cosigners_signed = false;
-        }
-        if role_signed {
+        if signed_cosigners.contains(&g_idx) {
             continue;
         }
-        check_unsigned_role_servers_and_successors(role, prev_manifest, proposal, &mut reduced)?;
+        check_unsigned_role_servers(role, prev_manifest, proposal, &mut reduced)?;
     }
 
     if !creator_signed {
         let mut unused_creator_reduce = false;
-        check_unsigned_role_servers_and_successors(
+        check_unsigned_role_servers(
             NominatedBy::Creator,
             prev_manifest,
             proposal,
@@ -349,17 +280,21 @@ pub fn verify_nomination_binding(
         .filter(|s| s.nominated_by == NominatedBy::Creator)
         .count();
 
-    let has_cosigners = !prev_manifest.authority.cosigner_mig_pubs.is_empty();
-    let unanimous = creator_signed && all_cosigners_signed;
+    // B3: Active co-signers are strictly those still holding >= 1 seat in `prev_manifest.servers`.
+    let active_cosigners = prev_manifest.active_cosigner_indices();
+    let has_active_cosigners = !active_cosigners.is_empty();
+    let all_active_cosigners_signed =
+        has_active_cosigners && active_cosigners.iter().all(|g| signed_cosigners.contains(g));
+    let unanimous = creator_signed && (!has_active_cosigners || all_active_cosigners_signed);
 
-    if has_cosigners && !unanimous {
+    if has_active_cosigners && !unanimous {
         if new_creator_cnt > prev_creator_cnt {
-            return Err("cannot expand creator-nominated seats without all cosigners co-signing");
+            return Err("cannot expand creator-nominated seats without all active cosigners co-signing");
         }
         let emergency_cosigner_takeover = !creator_signed
-            && all_cosigners_signed
+            && all_active_cosigners_signed
             && new_creator_cnt == 0
-            && proposal.new_servers.len() == usize::from(prev_manifest.threshold)
+            && proposal.new_servers.len() >= usize::from(prev_manifest.threshold)
             && proposal.new_servers.len() <= prev_manifest.servers.len();
         for idx_usize in 0..prev_manifest.authority.cosigner_mig_pubs.len() {
             let g_idx = u8::try_from(idx_usize).map_err(|_| "cosigner count overflow")?;
@@ -374,9 +309,11 @@ pub fn verify_nomination_binding(
                 .iter()
                 .filter(|s| s.nominated_by == role)
                 .count();
-            if new_cnt > prev_cnt && !emergency_cosigner_takeover {
+            if new_cnt > prev_cnt
+                && !(emergency_cosigner_takeover && active_cosigners.contains(&g_idx))
+            {
                 return Err(
-                    "cannot expand nominated seats without creator and all cosigners signing",
+                    "cannot expand nominated seats without creator and all active cosigners signing",
                 );
             }
         }
@@ -386,15 +323,15 @@ pub fn verify_nomination_binding(
         return Err("cannot shrink multi-server committee below threshold 2");
     }
 
-    if has_cosigners && !unanimous {
+    if has_active_cosigners && !unanimous {
         if proposal.new_threshold < prev_manifest.threshold {
             return Err(
-                "cannot reduce committee threshold without creator and all cosigners signing",
+                "cannot reduce committee threshold without creator and all active cosigners signing",
             );
         }
         if proposal.new_threshold > prev_manifest.threshold {
             return Err(
-                "cannot alter committee threshold without creator and all cosigners signing",
+                "cannot alter committee threshold without creator and all active cosigners signing",
             );
         }
     }
@@ -404,7 +341,7 @@ pub fn verify_nomination_binding(
     })
 }
 
-fn check_unsigned_role_servers_and_successors(
+fn check_unsigned_role_servers(
     role: NominatedBy,
     prev_manifest: &AnchorManifest,
     proposal: &MigrationProposal,
@@ -425,52 +362,19 @@ fn check_unsigned_role_servers_and_successors(
         return Err("cannot expand seats for an un-signed nominator");
     }
 
-    let prev_succ: Vec<&ServerEntry> = prev_manifest
-        .successors
-        .iter()
-        .filter(|s| s.nominated_by == role)
-        .collect();
-    let new_succ: Vec<&ServerEntry> = proposal
-        .new_successors
-        .iter()
-        .filter(|s| s.nominated_by == role)
-        .collect();
-
     let prev_active_set: HashSet<([u8; 32], [u8; 32])> = prev_active
         .iter()
         .map(|s| (s.admin_pub, s.lock_pub))
         .collect();
-    let added: Vec<&ServerEntry> = new_active
+    if new_active
         .iter()
-        .copied()
-        .filter(|s| !prev_active_set.contains(&(s.admin_pub, s.lock_pub)))
-        .collect();
-
-    if added.len() > prev_succ.len() {
-        return Err("replacement server is not in declared standby successors");
-    }
-    for (idx, added_srv) in added.iter().enumerate() {
-        if !added_srv.same_identity(prev_succ[idx]) {
-            return Err("standby successors must be promoted in declared FIFO order");
-        }
-    }
-    let remaining_succ = &prev_succ[added.len()..];
-    if new_succ.len() != remaining_succ.len()
-        || new_succ
-            .iter()
-            .zip(remaining_succ)
-            .any(|(a, b)| !a.same_identity(b))
+        .any(|s| !prev_active_set.contains(&(s.admin_pub, s.lock_pub)))
     {
-        return Err("unpromoted successors must remain unchanged for un-signed nominator");
+        return Err("cannot replace seat of an un-signed nominator");
     }
 
-    if new_active.len() < prev_active.len() {
-        if !remaining_succ.is_empty() {
-            return Err("cannot shrink nominator seat while unused standby successors remain");
-        }
-        if matches!(role, NominatedBy::Cosigner(_)) {
-            *reduced_flag = true;
-        }
+    if new_active.len() < prev_active.len() && matches!(role, NominatedBy::Cosigner(_)) {
+        *reduced_flag = true;
     }
     Ok(())
 }
@@ -1597,7 +1501,6 @@ impl MigrationCert {
             revision: self.proposal.to_rev,
             threshold: self.proposal.new_threshold,
             servers: self.proposal.new_servers.clone(),
-            successors: self.proposal.new_successors.clone(),
             authority: prev_manifest.authority.clone(),
             migration_chain: next_chain,
             issued_at_ms: self.proposal.proposed_at.saturating_mul(1_000),
@@ -1887,6 +1790,7 @@ mod tests {
         let g_pub = g_sk.verifying_key().to_bytes();
         let recv_sk = SigningKey::from_bytes(&[recv_seed; 32]);
         let recv_hash = hash_pubkey_sha3(&recv_sk.verifying_key().to_bytes());
+        let enc_payload = [0x22; crate::HOP_ENCRYPTED_PAYLOAD_LEN];
         let mut cp = CausalOutputProof {
             anchor_id,
             slot,
@@ -1897,6 +1801,7 @@ mod tests {
             sender_pubkey: g_pub,
             receiver_pubkey_hash: recv_hash,
             change_pubkey_hash: None,
+            encrypted_payload_hash: crate::causal::hash_encrypted_payload(&enc_payload),
             causal_sig: [0; 64],
         };
         cp.causal_sig = g_sk.sign(&cp.digest().unwrap()).to_bytes();
@@ -1990,7 +1895,7 @@ mod tests {
         let (s1, sk1, _) = make_server(1, NominatedBy::Creator);
         let (s2, sk2, _) = make_server(2, NominatedBy::Cosigner(0));
         let (s3, _sk3, _) = make_server(3, NominatedBy::Cosigner(0));
-        let (s4, _sk4, _) = make_server(4, NominatedBy::Creator);
+        let (_s4, _sk4, _) = make_server(4, NominatedBy::Creator);
         let (s5, sk5, _) = make_server(5, NominatedBy::Cosigner(0));
         let (s6_creator, sk6, _) = make_server(6, NominatedBy::Creator);
 
@@ -1999,7 +1904,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: vec![s4.clone(), s5.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
@@ -2017,21 +1921,19 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s6_creator.clone()],
-            new_successors: vec![s4.clone(), s5.clone()],
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        evil_prop.proposer_sig = Some(
+        evil_prop.proposer_sig = 
             creator_mig_sk
                 .sign(&evil_prop.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         assert_eq!(
             evil_prop.verify_against_manifest(&anchor_id, &rev1),
-            Err("cannot shrink nominator seat while unused standby successors remain")
+            Err("cannot expand creator-nominated seats without all active cosigners co-signing")
         );
 
         // Compromised creator proposal can be vetoed by Cosigner(0), while Creator cannot veto own proposal
@@ -2065,20 +1967,25 @@ mod tests {
             .verify(&rev1.authority, &evil_prop.initiator)
             .is_ok());
 
-        // Step 1 -> 2: Any holder promotes Cosigner(0) standby s5 to replace s3
-        let prop_rev2 = MigrationProposal {
+        // Step 1 -> 2: Creator + Cosigner(0) co-sign replacing s3 with s5
+        let mut prop_rev2 = MigrationProposal {
             anchor_id,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s5.clone()],
-            new_successors: vec![s4.clone()],
             retain_until_quarter: q,
             proposed_at: 1_760_200_000,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
+        let d2 = prop_rev2.core_digest().unwrap();
+        prop_rev2.proposer_sig = creator_mig_sk.sign(&d2).to_bytes();
+        prop_rev2.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 0,
+            sig: g0_mig_sk.sign(&d2).to_bytes(),
+        }];
         let cert12 = build_cert(
             anchor_id,
             &rev1,
@@ -2098,18 +2005,16 @@ mod tests {
             to_rev: 3,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone()],
-            new_successors: vec![s4.clone()],
             retain_until_quarter: q,
             proposed_at: 1_760_600_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop_rev3.proposer_sig = Some(
+        prop_rev3.proposer_sig = 
             creator_mig_sk
                 .sign(&prop_rev3.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         let cert23 = build_cert(
             anchor_id,
             &rev2,
@@ -2128,18 +2033,16 @@ mod tests {
             to_rev: 4,
             new_threshold: 2,
             new_servers: vec![s6_creator, s2.clone()],
-            new_successors: vec![s4],
             retain_until_quarter: q,
             proposed_at: 1_761_000_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop_rev4.proposer_sig = Some(
+        prop_rev4.proposer_sig = 
             creator_mig_sk
                 .sign(&prop_rev4.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         let cert34 = build_cert(
             anchor_id,
             &rev3,
@@ -2170,7 +2073,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1, s2, s3.clone()],
-            successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -2181,20 +2083,20 @@ mod tests {
         };
         let anchor_id = rev1.rev1_anchor_id().unwrap();
 
-        let prop = MigrationProposal {
+        let mut prop = MigrationProposal {
             anchor_id,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![rev1.servers[0].clone(), rev1.servers[1].clone(), s4],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
         let prop_hash = prop.core_digest().unwrap();
+        prop.proposer_sig = creator_mig_sk.sign(&prop_hash).to_bytes();
 
         // Slot 1 has a QC on e1_win (s1 & s2 hold e1_win, s3 holds conflicting e1_lose)
         let e1_win = make_root_entry(anchor_id, &creator_mig_sk, 1, 11);
@@ -2452,7 +2354,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3],
-            successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g0_mig_pub],
@@ -2473,14 +2374,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, relocated_s2, s4],
-            new_successors: Vec::new(),
             retain_until_quarter: rev1.retain_until_quarter,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let outcome = verify_nomination_binding(&rev1, &prop).unwrap();
         assert!(!outcome.cosigner_protection_reduced);
     }
@@ -2499,7 +2399,6 @@ mod tests {
             revision: 1,
             threshold: 1,
             servers: vec![s1.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -2515,18 +2414,16 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        grow_prop.proposer_sig = Some(
+        grow_prop.proposer_sig = 
             creator_mig_sk
                 .sign(&grow_prop.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         assert!(is_pure_committee_growth(&rev1_single, &grow_prop));
         assert!(grow_prop
             .verify_against_manifest(&aid_single, &rev1_single)
@@ -2537,7 +2434,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -2553,18 +2449,16 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s4.clone()],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        replace_prop.proposer_sig = Some(
+        replace_prop.proposer_sig = 
             creator_mig_sk
                 .sign(&replace_prop.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         assert!(!is_pure_committee_growth(&rev1_three, &replace_prop));
         assert!(replace_prop
             .verify_against_manifest(&aid_three, &rev1_three)
@@ -2577,18 +2471,16 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        shrink_to_two.proposer_sig = Some(
+        shrink_to_two.proposer_sig = 
             creator_mig_sk
                 .sign(&shrink_to_two.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         assert!(!is_pure_committee_growth(&rev1_three, &shrink_to_two));
         assert!(shrink_to_two
             .verify_against_manifest(&aid_three, &rev1_three)
@@ -2601,18 +2493,16 @@ mod tests {
             to_rev: 2,
             new_threshold: 1,
             new_servers: vec![s1],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        collapse_to_one.proposer_sig = Some(
+        collapse_to_one.proposer_sig = 
             creator_mig_sk
                 .sign(&collapse_to_one.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         assert!(!is_pure_committee_growth(&rev1_three, &collapse_to_one));
         let err = collapse_to_one
             .verify_against_manifest(&aid_three, &rev1_three)
@@ -2631,7 +2521,6 @@ mod tests {
             revision: 1,
             threshold: 3,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
@@ -2648,14 +2537,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s2, s3],
-            new_successors: Vec::new(),
             retain_until_quarter: rev1.retain_until_quarter,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let err = verify_nomination_binding(&rev1, &prop).unwrap_err();
         assert!(err.contains("reduce committee threshold"));
 
@@ -2680,7 +2568,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![c0_mig_sk.verifying_key().to_bytes()],
@@ -2690,20 +2577,24 @@ mod tests {
             retain_until_quarter: q,
         };
         let anchor_id = rev1.rev1_anchor_id().unwrap();
-        let prop = MigrationProposal {
+        let mut prop = MigrationProposal {
             anchor_id,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s2, s4],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
         let prop_hash = prop.core_digest().unwrap();
+        prop.proposer_sig = creator_mig_sk.sign(&prop_hash).to_bytes();
+        prop.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 0,
+            sig: c0_mig_sk.sign(&prop_hash).to_bytes(),
+        }];
 
         let root_a = make_root_entry(anchor_id, &creator_mig_sk, 1, 11);
         let root_b = make_root_entry(anchor_id, &creator_mig_sk, 2, 21);
@@ -2826,7 +2717,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2],
-            successors: vec![s3.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -2842,14 +2732,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s3],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop.proposer_sig = Some(creator_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let prop_hash = prop.core_digest().unwrap();
 
         let shared_slot = derive_slot(&anchor_id, &[0xAA; 32]);
@@ -2861,6 +2750,7 @@ mod tests {
         let make_root = |sk: &SigningKey, child_lock: [u8; 32], recv_sk: &SigningKey| {
             let sender_pubkey = sk.verifying_key().to_bytes();
             let receiver_pubkey_hash = hash_pubkey_sha3(&recv_sk.verifying_key().to_bytes());
+            let enc_payload = [0x22; crate::HOP_ENCRYPTED_PAYLOAD_LEN];
             let mut cp = CausalOutputProof {
                 anchor_id,
                 slot: shared_slot,
@@ -2871,6 +2761,7 @@ mod tests {
                 sender_pubkey,
                 receiver_pubkey_hash,
                 change_pubkey_hash: None,
+                encrypted_payload_hash: crate::causal::hash_encrypted_payload(&enc_payload),
                 causal_sig: [0; 64],
             };
             cp.causal_sig = sk.sign(&cp.digest().unwrap()).to_bytes();
@@ -2892,7 +2783,7 @@ mod tests {
                 change_pubkey_hash: None,
                 causal_sig: cp.causal_sig,
                 root_mig_sig: Some(rms),
-                encrypted_payload: [0x22; crate::HOP_ENCRYPTED_PAYLOAD_LEN],
+                encrypted_payload: enc_payload,
                 pow_nonce: 0,
             }
         };
@@ -2901,6 +2792,7 @@ mod tests {
             let child_lock = [slot_b.wrapping_add(1); 32];
             let sender_pubkey = sender_sk.verifying_key().to_bytes();
             let receiver_pubkey_hash = [slot_b.wrapping_add(2); 32];
+            let enc_payload = [0x33; crate::HOP_ENCRYPTED_PAYLOAD_LEN];
             let mut cp = CausalOutputProof {
                 anchor_id,
                 slot,
@@ -2911,6 +2803,7 @@ mod tests {
                 sender_pubkey,
                 receiver_pubkey_hash,
                 change_pubkey_hash: None,
+                encrypted_payload_hash: crate::causal::hash_encrypted_payload(&enc_payload),
                 causal_sig: [0; 64],
             };
             cp.causal_sig = sender_sk.sign(&cp.digest().unwrap()).to_bytes();
@@ -2925,7 +2818,7 @@ mod tests {
                 change_pubkey_hash: None,
                 causal_sig: cp.causal_sig,
                 root_mig_sig: None,
-                encrypted_payload: [0x33; crate::HOP_ENCRYPTED_PAYLOAD_LEN],
+                encrypted_payload: enc_payload,
                 pow_nonce: 0,
             }
         };
@@ -3063,7 +2956,6 @@ mod tests {
             revision: 1,
             threshold: 1,
             servers: vec![s1.clone()],
-            successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -3080,15 +2972,14 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            new_successors: vec![s4.clone()],
             retain_until_quarter: q,
             proposed_at: 1_760_050_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
         let pd12 = prop_1_to_2.core_digest().unwrap();
-        prop_1_to_2.proposer_sig = Some(creator_mig_sk.sign(&pd12).to_bytes());
+        prop_1_to_2.proposer_sig = creator_mig_sk.sign(&pd12).to_bytes();
         let cert_1_to_2 = build_cert(
             anchor_id,
             &rev1,
@@ -3101,7 +2992,6 @@ mod tests {
             revision: 2,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: vec![s4.clone()],
             authority: rev1.authority.clone(),
             migration_chain: vec![cert_1_to_2],
             issued_at_ms: 1_760_050_000_000,
@@ -3120,20 +3010,20 @@ mod tests {
             Err("manifest_revision out of range")
         );
 
-        let prop_2_to_3 = MigrationProposal {
+        let mut prop_2_to_3 = MigrationProposal {
             anchor_id,
             from_rev: 2,
             to_rev: 3,
             new_threshold: 2,
             new_servers: vec![s1.clone(), s2.clone(), s4],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
         let prop23_hash = prop_2_to_3.core_digest().unwrap();
+        prop_2_to_3.proposer_sig = creator_mig_sk.sign(&prop23_hash).to_bytes();
 
         let e_win = make_root_entry(anchor_id, &creator_mig_sk, 1, 11);
         let e_lose = make_root_entry(anchor_id, &creator_mig_sk, 1, 12);
@@ -3295,6 +3185,7 @@ mod tests {
         let receiver_pubkey_hash = hash_pubkey_sha3(&recv_sk.verifying_key().to_bytes());
         let change_pubkey_hash =
             change_sk.map(|ck| hash_pubkey_sha3(&ck.verifying_key().to_bytes()));
+        let enc_payload = [child_b; crate::HOP_ENCRYPTED_PAYLOAD_LEN];
         let mut cp = CausalOutputProof {
             anchor_id,
             slot,
@@ -3305,6 +3196,7 @@ mod tests {
             sender_pubkey,
             receiver_pubkey_hash,
             change_pubkey_hash,
+            encrypted_payload_hash: crate::causal::hash_encrypted_payload(&enc_payload),
             causal_sig: [0; 64],
         };
         cp.causal_sig = sender_sk.sign(&cp.digest().unwrap()).to_bytes();
@@ -3379,7 +3271,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone()],
-            successors: vec![s3.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -3389,20 +3280,20 @@ mod tests {
             retain_until_quarter: q,
         };
         let anchor_id = rev1.rev1_anchor_id().unwrap();
-        let prop = MigrationProposal {
+        let mut prop = MigrationProposal {
             anchor_id,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s3],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
         let prop_hash = prop.core_digest().unwrap();
+        prop.proposer_sig = creator_mig_sk.sign(&prop_hash).to_bytes();
 
         let (sk_r0, sk_r0_recv, sk_p1, sk_p2, sk_leaf) = (
             SigningKey::from_bytes(&[0x71; 32]),
@@ -3508,7 +3399,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -3518,20 +3408,20 @@ mod tests {
             retain_until_quarter: q,
         };
         let anchor_id = rev1.rev1_anchor_id().unwrap();
-        let prop12 = MigrationProposal {
+        let mut prop12 = MigrationProposal {
             anchor_id,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s2, s4],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
         let prop12_hash = prop12.core_digest().unwrap();
+        prop12.proposer_sig = creator_mig_sk.sign(&prop12_hash).to_bytes();
 
         let (sk_r, sk_win, sk_lose, sk_win_next, sk_lose_next, sk_leaf) = (
             SigningKey::from_bytes(&[0x81; 32]),
@@ -3675,7 +3565,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone()],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
@@ -3706,14 +3595,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1_reloc, s2.clone()],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        ok_prop.proposer_sig = Some(g0_mig_sk.sign(&ok_prop.core_digest().unwrap()).to_bytes());
+        ok_prop.proposer_sig = g0_mig_sk.sign(&ok_prop.core_digest().unwrap()).to_bytes();
         assert!(verify_nomination_binding(&rev1, &ok_prop).is_ok());
 
         // Swapping admin_pub & URLs while keeping s1.lock_pub on un-signed Creator seat MUST fail!
@@ -3738,78 +3626,111 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1_hijacked, s2],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        hijack_prop.proposer_sig = Some(
+        hijack_prop.proposer_sig = 
             g0_mig_sk
                 .sign(&hijack_prop.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         let err = verify_nomination_binding(&rev1, &hijack_prop).unwrap_err();
-        assert_eq!(
-            err,
-            "replacement server is not in declared standby successors"
-        );
+        assert_eq!(err, "cannot replace seat of an un-signed nominator");
     }
 
     #[test]
-    fn test_check_unsigned_role_standby_fifo_and_remaining_successor_invariants() {
+    fn test_b3_two_step_dead_cosigner_shrink_then_active_cosigner_emergency_takeover() {
         let creator_mig_sk = SigningKey::from_bytes(&[227; 32]);
         let g0_mig_sk = SigningKey::from_bytes(&[228; 32]);
-        let (s1, _, _) = make_server(1, NominatedBy::Creator);
-        let (s2, _, _) = make_server(2, NominatedBy::Cosigner(0));
-        let (sa, _, _) = make_server(3, NominatedBy::Cosigner(0));
-        let (sb, _, _) = make_server(4, NominatedBy::Cosigner(0));
-        let (sc, _, _) = make_server(5, NominatedBy::Cosigner(0));
+        let g1_mig_sk = SigningKey::from_bytes(&[229; 32]);
+        let (c1, sk_c1, _) = make_server(1, NominatedBy::Creator);
+        let (m0, sk_m0, _) = make_server(2, NominatedBy::Cosigner(0));
+        let (m1, sk_m1, _) = make_server(3, NominatedBy::Cosigner(1));
+        let (m1_extra, _, _) = make_server(4, NominatedBy::Cosigner(1));
         let q = encode_quarter(2035, 4).unwrap();
         let rev1 = AnchorManifest {
             revision: 1,
             threshold: 2,
-            servers: vec![s1.clone(), s2],
-            successors: vec![sa.clone(), sb.clone()],
+            servers: vec![c1.clone(), m0, m1.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
+                cosigner_mig_pubs: vec![
+                    g0_mig_sk.verifying_key().to_bytes(),
+                    g1_mig_sk.verifying_key().to_bytes(),
+                ],
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
         };
         let anchor_id = rev1.rev1_anchor_id().unwrap();
-        let sign_creator = |new_servers, new_successors| {
-            let mut prop = MigrationProposal {
-                anchor_id,
-                from_rev: 1,
-                to_rev: 2,
-                new_threshold: 2,
-                new_servers,
-                new_successors,
-                retain_until_quarter: q,
-                proposed_at: 1_760_100_000,
-                initiator: ProposalInitiator::Creator,
-                proposer_sig: None,
-                cosigner_cosigs: Vec::new(),
-            };
-            prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
-            verify_nomination_binding(&rev1, &prop)
+        assert_eq!(rev1.active_cosigner_indices(), vec![0, 1]);
+
+        // Step 1 (Rev 1 -> Rev 2): Dead Cosigner(0) removed by Creator -> cosigner_protection_reduced = true
+        let mut p12 = MigrationProposal {
+            anchor_id,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![c1, m1.clone()],
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
+            cosigner_cosigs: Vec::new(),
         };
-        assert_eq!(
-            sign_creator(vec![s1.clone(), sb.clone()], vec![sa.clone()]),
-            Err("standby successors must be promoted in declared FIFO order")
+        p12.proposer_sig = creator_mig_sk.sign(&p12.core_digest().unwrap()).to_bytes();
+        let cert12 = build_cert(
+            anchor_id,
+            &rev1,
+            &[&sk_c1, &sk_m1],
+            &[&sk_c1, &sk_m1],
+            p12,
+            [0x12; 32],
         );
+        let (rev2, reduced) = cert12.verify_step(&anchor_id, &rev1).unwrap();
+        assert!(reduced);
+        assert_eq!(rev2.active_cosigner_indices(), vec![1]);
+
+        // Inactive Cosigner(0) MUST NOT initiate rotation after its seat was removed
+        let mut bad_inactive = MigrationProposal {
+            anchor_id,
+            from_rev: 2,
+            to_rev: 3,
+            new_threshold: 2,
+            new_servers: vec![m1.clone(), m1_extra.clone()],
+            retain_until_quarter: q,
+            proposed_at: 1_763_000_000,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
+            proposer_sig: [0; 64],
+            cosigner_cosigs: Vec::new(),
+        };
+        bad_inactive.proposer_sig = g0_mig_sk
+            .sign(&bad_inactive.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(
-            sign_creator(vec![s1, sa.clone()], vec![sc]),
-            Err("unpromoted successors must remain unchanged for un-signed nominator")
+            bad_inactive.verify_against_manifest(&anchor_id, &rev2),
+            Err("inactive cosigner cannot initiate rotation")
         );
-        assert_eq!(
-            sign_creator(rev1.servers.clone(), vec![sa]),
-            Err("unpromoted successors must remain unchanged for un-signed nominator")
-        );
+
+        // Step 2 (Rev 2 -> Rev 3, B3): Surviving active Cosigner(1) completes 30d takeover ALONE!
+        let mut p23 = MigrationProposal {
+            anchor_id,
+            from_rev: 2,
+            to_rev: 3,
+            new_threshold: 2,
+            new_servers: vec![m1, m1_extra],
+            retain_until_quarter: q,
+            proposed_at: 1_763_000_000,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 1 },
+            proposer_sig: [0; 64],
+            cosigner_cosigs: Vec::new(),
+        };
+        p23.proposer_sig = g1_mig_sk.sign(&p23.core_digest().unwrap()).to_bytes();
+        assert!(p23.verify_against_manifest(&anchor_id, &rev2).is_ok());
+        let _ = sk_m0;
     }
 
     #[test]
@@ -3823,7 +3744,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone()],
-            successors: vec![s3.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -3839,14 +3759,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s2, s3],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let cert12 = build_cert(
             anchor_id,
             &rev1,
@@ -3885,7 +3804,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone()],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],
@@ -3901,14 +3819,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s2, s3],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let prop_hash = prop.core_digest().unwrap();
         (
             rev1,
@@ -4070,7 +3987,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), sg.clone()],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
@@ -4086,14 +4002,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 1,
             new_servers: vec![sg.clone()],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        collapse.proposer_sig = Some(g0_mig_sk.sign(&collapse.core_digest().unwrap()).to_bytes());
+        collapse.proposer_sig = g0_mig_sk.sign(&collapse.core_digest().unwrap()).to_bytes();
         assert_eq!(
             collapse.verify_against_manifest(&aid_2of3, &rev1_2of3),
             Err("cannot shrink multi-server committee below threshold 2")
@@ -4102,7 +4017,7 @@ mod tests {
         let mut keep_q2 = collapse;
         keep_q2.new_threshold = 2;
         keep_q2.new_servers = vec![s1.clone(), sg.clone()];
-        keep_q2.proposer_sig = Some(g0_mig_sk.sign(&keep_q2.core_digest().unwrap()).to_bytes());
+        keep_q2.proposer_sig = g0_mig_sk.sign(&keep_q2.core_digest().unwrap()).to_bytes();
         assert!(keep_q2
             .verify_against_manifest(&aid_2of3, &rev1_2of3)
             .is_ok());
@@ -4111,11 +4026,10 @@ mod tests {
         collapse_unanimous.new_threshold = 1;
         collapse_unanimous.new_servers = vec![sg.clone()];
         collapse_unanimous.initiator = ProposalInitiator::Creator;
-        collapse_unanimous.proposer_sig = Some(
+        collapse_unanimous.proposer_sig = 
             creator_mig_sk
                 .sign(&collapse_unanimous.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         collapse_unanimous.cosigner_cosigs = vec![CosignerCosig {
             cosigner_index: 0,
             sig: g0_mig_sk
@@ -4138,14 +4052,13 @@ mod tests {
                 to_rev: 2,
                 new_threshold,
                 new_servers,
-                new_successors: vec![],
                 retain_until_quarter: q,
                 proposed_at: 1_760_100_000,
                 initiator,
-                proposer_sig: None,
+                proposer_sig: [0; 64],
                 cosigner_cosigs: cosigs,
             };
-            p.proposer_sig = Some(signer.sign(&p.core_digest().unwrap()).to_bytes());
+            p.proposer_sig = signer.sign(&p.core_digest().unwrap()).to_bytes();
             p
         };
 
@@ -4158,7 +4071,7 @@ mod tests {
         );
         assert_eq!(
             raise_q3.verify_against_manifest(&aid_2of3, &rev1_2of3),
-            Err("cannot alter committee threshold without creator and all cosigners signing")
+            Err("cannot alter committee threshold without creator and all active cosigners signing")
         );
         // Positive baseline: unanimous signature (Creator + Cosigner(0)) CAN raise threshold 2/3 -> 3/3
         let sig_unanimous_q3 = mk_2of3_prop(
@@ -4194,7 +4107,7 @@ mod tests {
         );
         assert_eq!(
             creator_raise_q3.verify_against_manifest(&aid_2of3, &rev1_2of3),
-            Err("cannot alter committee threshold without creator and all cosigners signing")
+            Err("cannot alter committee threshold without creator and all active cosigners signing")
         );
 
         // Unilateral Cosigner(0) seat packing (expanding own seats 1 -> 3 to seize 3/5 majority) MUST fail
@@ -4209,14 +4122,13 @@ mod tests {
         );
         assert_eq!(
             pack_cosigner.verify_against_manifest(&aid_2of3, &rev1_2of3),
-            Err("cannot expand nominated seats without creator and all cosigners signing")
+            Err("cannot expand nominated seats without creator and all active cosigners signing")
         );
 
         let rev1_3of5 = AnchorManifest {
             revision: 1,
             threshold: 3,
             servers: vec![s1.clone(), s2, sg.clone(), s4.clone(), s5],
-            successors: vec![],
             authority: rev1_2of3.authority,
             migration_chain: vec![],
             issued_at_ms: 1_760_000_000_000,
@@ -4229,18 +4141,16 @@ mod tests {
             to_rev: 2,
             new_threshold: 1,
             new_servers: vec![sg.clone()],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        collapse_3of5.proposer_sig = Some(
+        collapse_3of5.proposer_sig = 
             creator_mig_sk
                 .sign(&collapse_3of5.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         collapse_3of5.cosigner_cosigs = vec![CosignerCosig {
             cosigner_index: 0,
             sig: g0_mig_sk
@@ -4258,28 +4168,25 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, sg, s4],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        drop_without_creator.proposer_sig = Some(
+        drop_without_creator.proposer_sig = 
             g0_mig_sk
                 .sign(&drop_without_creator.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         assert_eq!(
             drop_without_creator.verify_against_manifest(&aid_3of5, &rev1_3of5),
-            Err("cannot reduce committee threshold without creator and all cosigners signing")
+            Err("cannot reduce committee threshold without creator and all active cosigners signing")
         );
         drop_without_creator.initiator = ProposalInitiator::Creator;
-        drop_without_creator.proposer_sig = Some(
+        drop_without_creator.proposer_sig = 
             creator_mig_sk
                 .sign(&drop_without_creator.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         drop_without_creator.cosigner_cosigs = vec![CosignerCosig {
             cosigner_index: 0,
             sig: g0_mig_sk
@@ -4384,7 +4291,6 @@ mod tests {
             revision: 1,
             threshold: threshold_rev1,
             servers: servers[..rev1_server_count].to_vec(),
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],
@@ -4400,18 +4306,16 @@ mod tests {
             to_rev: 2,
             new_threshold: threshold_rev2,
             new_servers: servers.clone(),
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_050_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        prop_1_to_2.proposer_sig = Some(
+        prop_1_to_2.proposer_sig = 
             creator_mig_sk
                 .sign(&prop_1_to_2.core_digest().unwrap())
-                .to_bytes(),
-        );
+                .to_bytes();
         let old_sk_refs: Vec<&SigningKey> = sks[..rev1_server_count].iter().collect();
         let new_sk_refs: Vec<&SigningKey> = sks.iter().collect();
         let cert_1_to_2 = build_cert(
@@ -4426,7 +4330,6 @@ mod tests {
             revision: 2,
             threshold: threshold_rev2,
             servers,
-            successors: vec![],
             authority: rev1.authority,
             migration_chain: vec![cert_1_to_2],
             issued_at_ms: 1_760_050_000_000,
@@ -4449,14 +4352,13 @@ mod tests {
             to_rev: 3,
             new_threshold,
             new_servers,
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        p.proposer_sig = Some(creator_mig_sk.sign(&p.core_digest().unwrap()).to_bytes());
+        p.proposer_sig = creator_mig_sk.sign(&p.core_digest().unwrap()).to_bytes();
         p
     }
 
@@ -4750,18 +4652,21 @@ mod tests {
     }
 
     #[test]
-    fn test_nomination_binding_allows_1of1_cosigner_takeover_and_rejects_1of1_packing() {
+    fn test_nomination_binding_rejects_inactive_cosigner_on_1of1_and_allows_active_1of1_swap() {
         let creator_mig_sk = SigningKey::from_bytes(&[238; 32]);
         let g0_mig_sk = SigningKey::from_bytes(&[239; 32]);
         let (s1, _, _) = make_server(41, NominatedBy::Creator);
+        let (sg0, _, _) = make_server(40, NominatedBy::Cosigner(0));
         let (sg1, _, _) = make_server(42, NominatedBy::Cosigner(0));
         let (sg2, _, _) = make_server(43, NominatedBy::Cosigner(0));
         let q = encode_quarter(2035, 4).unwrap();
-        let rev1_1of1 = AnchorManifest {
+
+        // B3: On a 1-of-1 Creator-only manifest where Cosigner(0) holds 0 seats, Cosigner(0) is
+        // inactive and MUST NOT initiate rotation (prevents removed/0-seat cosigners from hijacking).
+        let rev1_1of1_creator = AnchorManifest {
             revision: 1,
             threshold: 1,
             servers: vec![s1.clone()],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
@@ -4770,46 +4675,85 @@ mod tests {
             issued_at_ms: 1_760_000_000_000,
             retain_until_quarter: q,
         };
-        let aid = rev1_1of1.rev1_anchor_id().unwrap();
+        let aid_creator = rev1_1of1_creator.rev1_anchor_id().unwrap();
 
-        let mut takeover = MigrationProposal {
-            anchor_id: aid,
+        let mut inactive_takeover = MigrationProposal {
+            anchor_id: aid_creator,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 1,
             new_servers: vec![sg1.clone()],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_762_700_000,
             initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        takeover.proposer_sig = Some(g0_mig_sk.sign(&takeover.core_digest().unwrap()).to_bytes());
-        assert!(takeover.verify_against_manifest(&aid, &rev1_1of1).is_ok());
+        inactive_takeover.proposer_sig = g0_mig_sk
+            .sign(&inactive_takeover.core_digest().unwrap())
+            .to_bytes();
+        assert_eq!(
+            inactive_takeover.verify_against_manifest(&aid_creator, &rev1_1of1_creator),
+            Err("inactive cosigner cannot initiate rotation")
+        );
+
+        // Active 1-of-1 cosigner CAN swap its own seat (1 -> 1), and CANNOT pack seats (1 -> 2).
+        let rev1_1of1_cosigner = AnchorManifest {
+            revision: 1,
+            threshold: 1,
+            servers: vec![sg0],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid_cosigner = rev1_1of1_cosigner.rev1_anchor_id().unwrap();
+
+        let mut active_swap = MigrationProposal {
+            anchor_id: aid_cosigner,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 1,
+            new_servers: vec![sg1.clone()],
+            retain_until_quarter: q,
+            proposed_at: 1_762_700_000,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        active_swap.proposer_sig = g0_mig_sk
+            .sign(&active_swap.core_digest().unwrap())
+            .to_bytes();
+        assert!(active_swap
+            .verify_against_manifest(&aid_cosigner, &rev1_1of1_cosigner)
+            .is_ok());
 
         let mut pack_1of1 = MigrationProposal {
-            anchor_id: aid,
+            anchor_id: aid_cosigner,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
-            new_servers: vec![s1, sg1, sg2],
-            new_successors: vec![],
+            new_servers: vec![sg1, sg2],
             retain_until_quarter: q,
             proposed_at: 1_762_700_001,
             initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        pack_1of1.proposer_sig = Some(g0_mig_sk.sign(&pack_1of1.core_digest().unwrap()).to_bytes());
+        pack_1of1.proposer_sig = g0_mig_sk
+            .sign(&pack_1of1.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(
-            pack_1of1.verify_against_manifest(&aid, &rev1_1of1),
-            Err("cannot expand nominated seats without creator and all cosigners signing")
+            pack_1of1.verify_against_manifest(&aid_cosigner, &rev1_1of1_cosigner),
+            Err("cannot expand nominated seats without creator and all active cosigners signing")
         );
     }
 
     #[test]
-    fn test_emergency_unanimous_cosigner_takeover_on_2of3_allows_threshold_and_rejects_packing() {
+    fn test_emergency_unanimous_cosigner_takeover_on_2of3_allows_threshold_to_prev_len_and_rejects_packing() {
         let creator_mig_sk = SigningKey::from_bytes(&[240; 32]);
         let g0_mig_sk = SigningKey::from_bytes(&[241; 32]);
         let (c1, _, _) = make_server(51, NominatedBy::Creator);
@@ -4817,12 +4761,12 @@ mod tests {
         let (c2, _, _) = make_server(53, NominatedBy::Creator);
         let (g0_new, _, _) = make_server(54, NominatedBy::Cosigner(0));
         let (g0_extra, _, _) = make_server(55, NominatedBy::Cosigner(0));
+        let (g0_fourth, _, _) = make_server(56, NominatedBy::Cosigner(0));
         let q = encode_quarter(2035, 4).unwrap();
         let rev1 = AnchorManifest {
             revision: 1,
             threshold: 2,
             servers: vec![c1.clone(), g0.clone(), c2],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![g0_mig_sk.verifying_key().to_bytes()],
@@ -4840,31 +4784,40 @@ mod tests {
                 to_rev: 2,
                 new_threshold: 2,
                 new_servers: servers,
-                new_successors: vec![],
                 retain_until_quarter: q,
                 proposed_at: ts,
                 initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-                proposer_sig: None,
+                proposer_sig: [0; 64],
                 cosigner_cosigs: vec![],
             };
-            p.proposer_sig = Some(g0_mig_sk.sign(&p.core_digest().unwrap()).to_bytes());
+            p.proposer_sig = g0_mig_sk.sign(&p.core_digest().unwrap()).to_bytes();
             p
         };
 
-        // (a) [C, G0, C] threshold=2 allows unanimous [G0, G0] takeover
+        // (a1) [C, G0, C] threshold=2 allows unanimous [G0, G0] takeover (size = threshold = 2)
         assert!(mk_prop(vec![g0.clone(), g0_new.clone()], 1_762_700_000)
             .verify_against_manifest(&aid, &rev1)
             .is_ok());
-        // (b) Rejects [G0, G0, G0] packing above threshold
+        // (a2) B3: Allows preserving 2-of-3 redundancy [G0, G0, G0] (threshold <= 3 <= prev.len())
+        assert!(mk_prop(
+            vec![g0.clone(), g0_new.clone(), g0_extra.clone()],
+            1_762_700_001
+        )
+        .verify_against_manifest(&aid, &rev1)
+        .is_ok());
+        // (b) Rejects [G0, G0, G0, G0] packing above prev.servers.len() (4 > 3)
         assert_eq!(
-            mk_prop(vec![g0.clone(), g0_new.clone(), g0_extra], 1_762_700_001)
-                .verify_against_manifest(&aid, &rev1),
-            Err("cannot expand nominated seats without creator and all cosigners signing")
+            mk_prop(
+                vec![g0.clone(), g0_new.clone(), g0_extra, g0_fourth],
+                1_762_700_002
+            )
+            .verify_against_manifest(&aid, &rev1),
+            Err("committee threshold must satisfy 2 * threshold > members.len()")
         );
         // (b2) Rejects [C, G0, G0] when creator seats remain
         assert_eq!(
-            mk_prop(vec![c1, g0, g0_new], 1_762_700_002).verify_against_manifest(&aid, &rev1),
-            Err("cannot expand nominated seats without creator and all cosigners signing")
+            mk_prop(vec![c1, g0, g0_new], 1_762_700_003).verify_against_manifest(&aid, &rev1),
+            Err("cannot expand nominated seats without creator and all active cosigners signing")
         );
     }
 
@@ -4882,7 +4835,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![c1, g0.clone(), g1],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![
@@ -4901,17 +4853,16 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![g0, g0_new],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_762_700_000,
             initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        p.proposer_sig = Some(g0_mig_sk.sign(&p.core_digest().unwrap()).to_bytes());
+        p.proposer_sig = g0_mig_sk.sign(&p.core_digest().unwrap()).to_bytes();
         assert_eq!(
             p.verify_against_manifest(&aid, &rev1),
-            Err("cannot expand nominated seats without creator and all cosigners signing")
+            Err("cannot expand nominated seats without creator and all active cosigners signing")
         );
     }
 
@@ -4952,7 +4903,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3],
-            successors: vec![s4.clone()],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -4962,20 +4912,20 @@ mod tests {
             retain_until_quarter: q,
         };
         let anchor_id = rev1.rev1_anchor_id().unwrap();
-        let prop12 = MigrationProposal {
+        let mut prop12 = MigrationProposal {
             anchor_id,
             from_rev: 1,
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s2, s4],
-            new_successors: Vec::new(),
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
-            initiator: ProposalInitiator::HolderStandby,
-            proposer_sig: None,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
         let prop12_hash = prop12.core_digest().unwrap();
+        prop12.proposer_sig = creator_mig_sk.sign(&prop12_hash).to_bytes();
 
         let sk_r = SigningKey::from_bytes(&[0x41; 32]);
         let sk_1a = SigningKey::from_bytes(&[0x42; 32]);
@@ -5236,7 +5186,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],
@@ -5271,14 +5220,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![s1, s2, s3],
-            new_successors: vec![],
             retain_until_quarter: q,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let sk_refs = [&sk1, &sk2, &sk3];
         let mut cert = build_cert(
             aid,
@@ -5311,7 +5259,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![s1.clone(), s2],
-            successors: vec![],
             authority: AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: vec![],
@@ -5332,14 +5279,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: manifest_b.servers.clone(),
-            new_successors: vec![],
             retain_until_quarter: manifest_b.retain_until_quarter,
             proposed_at: 1_760_100_000,
             initiator: ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         assert_eq!(
             prop.verify_against_manifest(&aid_a, &manifest_b),
             Err("revision 1 manifest rev1_anchor_id mismatches expected anchor_id")

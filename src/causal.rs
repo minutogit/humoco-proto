@@ -93,8 +93,14 @@ mod serde_hex_361 {
     }
 }
 
-/// Author-signed causal commitment binding an L1 transaction hop to its parent output
-/// and next ephemeral owner hashes (`SPEC.md` §6.3).
+/// Computes the canonical 32-byte `SHA-256(encrypted_payload)` commitment bound by
+/// `CausalOutputProof` (B1 wire hardening; 0 extra bytes on the 701B `LockEntry`).
+pub fn hash_encrypted_payload(encrypted_payload: &[u8; HOP_ENCRYPTED_PAYLOAD_LEN]) -> [u8; 32] {
+    Sha256::digest(encrypted_payload).into()
+}
+
+/// Author-signed causal commitment binding an L1 transaction hop to its parent output,
+/// next ephemeral owner hashes, and encrypted payload commitment (`SPEC.md` §6.3, B1).
 ///
 /// **Architectural Invariant (ADR-001):** Transport- and hoster-agnostic L2 causal primitive;
 /// keep free of HTTP/PHP/Sync-server specifics so a future HMNN backend can adopt it verbatim.
@@ -125,13 +131,16 @@ pub struct CausalOutputProof {
     /// Optional `SHA3-256` hash of the split change ephemeral public key.
     #[serde(with = "serde_hex_opt_32")]
     pub change_pubkey_hash: Option<[u8; 32]>,
+    /// `SHA-256(entry.encrypted_payload)` preventing third-party ciphertext poisoning (B1).
+    #[serde(with = "serde_hex_32")]
+    pub encrypted_payload_hash: [u8; 32],
     /// Ed25519 signature by `sender_pubkey` over `CausalOutputProof::digest()`.
     #[serde(with = "serde_hex_64")]
     pub causal_sig: [u8; 64],
 }
 
 impl CausalOutputProof {
-    /// Validates structural bounds and computes the canonical 253-byte SHA-256 digest (`SPEC.md` §6.3).
+    /// Validates structural bounds and computes the canonical 285-byte SHA-256 digest (`SPEC.md` §6.3, B1).
     pub fn digest(&self) -> Result<[u8; 32], &'static str> {
         if self.output_branch > 1 {
             return Err("output_branch must be 0 or 1");
@@ -144,7 +153,7 @@ impl CausalOutputProof {
             return Err("non-root entry must reference a non-zero parent_slot");
         }
 
-        let mut buf = [0u8; 253];
+        let mut buf = [0u8; 285];
         buf[0..23].copy_from_slice(CAUSAL_OUTPUT_DOMAIN);
         buf[23..55].copy_from_slice(&self.anchor_id);
         buf[55..87].copy_from_slice(&self.slot);
@@ -163,6 +172,7 @@ impl CausalOutputProof {
                 buf[220] = 0;
             }
         }
+        buf[253..285].copy_from_slice(&self.encrypted_payload_hash);
         Ok(Sha256::digest(buf).into())
     }
 
@@ -400,6 +410,7 @@ impl LockEntry {
             sender_pubkey: self.sender_pubkey,
             receiver_pubkey_hash: self.receiver_pubkey_hash,
             change_pubkey_hash: self.change_pubkey_hash,
+            encrypted_payload_hash: hash_encrypted_payload(&self.encrypted_payload),
             causal_sig: self.causal_sig,
         }
     }
@@ -496,6 +507,7 @@ mod tests {
 
         let slot0 = derive_slot(&anchor_id, &[0x01; 32]);
         let child_lock0 = [0x01; 32];
+        let payload0 = [0x5A; HOP_ENCRYPTED_PAYLOAD_LEN];
         let mut proof0 = CausalOutputProof {
             anchor_id,
             slot: slot0,
@@ -506,6 +518,7 @@ mod tests {
             sender_pubkey: genesis_pub,
             receiver_pubkey_hash: recv1_hash,
             change_pubkey_hash: Some(change1_hash),
+            encrypted_payload_hash: hash_encrypted_payload(&payload0),
             causal_sig: [0; 64],
         };
         proof0.causal_sig = genesis_sk.sign(&proof0.digest().unwrap()).to_bytes();
@@ -525,7 +538,7 @@ mod tests {
             change_pubkey_hash: Some(change1_hash),
             causal_sig: proof0.causal_sig,
             root_mig_sig: Some(root_sig),
-            encrypted_payload: [0x5A; HOP_ENCRYPTED_PAYLOAD_LEN],
+            encrypted_payload: payload0,
             pow_nonce: pow0,
         };
 
@@ -541,10 +554,19 @@ mod tests {
             .verify_entry(&anchor_id, &creator_mig_pub, 8, None)
             .unwrap();
 
+        // B1 invariant: flipping a single bit in encrypted_payload must invalidate causal_sig!
+        let mut poisoned = root_entry.clone();
+        poisoned.encrypted_payload[0] ^= 0x01;
+        assert_eq!(
+            poisoned.verify_entry(&anchor_id, &creator_mig_pub, 8, None),
+            Err("invalid causal_sig")
+        );
+
         // Spend receiver branch (output_branch = 0) and change branch (output_branch = 1)
         let recv2_hash = [0x77; 32];
         let slot1_recv = derive_slot(&anchor_id, &[0x02; 32]);
         let child_lock1_recv = [0x02; 32];
+        let payload1 = [0x6B; HOP_ENCRYPTED_PAYLOAD_LEN];
         let mut proof1 = CausalOutputProof {
             anchor_id,
             slot: slot1_recv,
@@ -555,6 +577,7 @@ mod tests {
             sender_pubkey: recv1_pub,
             receiver_pubkey_hash: recv2_hash,
             change_pubkey_hash: None,
+            encrypted_payload_hash: hash_encrypted_payload(&payload1),
             causal_sig: [0; 64],
         };
         proof1.causal_sig = recv1_sk.sign(&proof1.digest().unwrap()).to_bytes();
@@ -570,7 +593,7 @@ mod tests {
             change_pubkey_hash: None,
             causal_sig: proof1.causal_sig,
             root_mig_sig: None,
-            encrypted_payload: [0x6B; HOP_ENCRYPTED_PAYLOAD_LEN],
+            encrypted_payload: payload1,
             pow_nonce: pow1,
         };
         spend_recv
